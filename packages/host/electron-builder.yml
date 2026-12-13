@@ -1,0 +1,42 @@
+appId: com.remotecontrol.app
+productName: RemoteControl
+npmRebuild: false
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+extraResources:
+  - from: ../web/dist
+    to: web-dist
+    filter:
+      - "**/*"
+asarUnpack:
+  - "**/node_modules/koffi/**"
+  - out/main/input-lock-worker.mjs
+publish:
+  provider: github
+  owner: DiaSy24
+  repo: RemoteControl
+  releaseType: release
+electronLanguages:
+  - tr
+  - en-US
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: "${productName}-Setup-${version}.${ext}"
+  requestedExecutionLevel: asInvoker
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: RemoteControl
+  runAfterFinish: true
+  installerLanguages:
+    - tr_TR
+  language: "1055"

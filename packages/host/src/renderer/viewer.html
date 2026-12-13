@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RemoteControl İzleyici</title>
+    <link rel="stylesheet" href="./viewer/styles.css" />
+  </head>
+  <body>
+    <div id="viewer-root" class="viewer-shell">
+      <header id="topbar" class="topbar">
+        <div class="tb-group">
+          <span class="tb-brand">RC</span>
+          <span id="host-title" class="tb-title">Bağlanıyor...</span>
+          <span id="transport-badge" class="pill muted">Hazır</span>
+          <span id="gamepad-badge" class="pill hidden">🎮 Kol Bağlı</span>
+        </div>
+        <div class="tb-group">
+          <button id="btn-pointer-lock" class="tb-btn" title="Oyun Faresi / Pointer Lock (Ctrl+Alt+G)">🎯 Oyun Faresi</button>
+          <button id="btn-hud" class="tb-btn" title="Telemetri HUD (Ctrl+Alt+S)">📊 HUD</button>
+          <button id="btn-stream-panel" class="tb-btn">⚙️ Yayın</button>
+          <button id="btn-keys" class="tb-btn">⌨️ Kısayollar</button>
+          <button id="btn-blackout" class="tb-btn">🕶️ Karartma</button>
+          <button id="btn-fullscreen" class="tb-btn" title="Tam Ekran (F11)">⛶</button>
+          <button id="btn-disconnect" class="tb-btn danger">Kes</button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <video id="remote-video" autoplay playsinline></video>
+
+        <div id="hud" class="hud hidden"></div>
+
+        <aside id="stream-drawer" class="drawer hidden"></aside>
+
+        <div id="keys-menu" class="popover hidden">
+          <button data-combo="Alt+Tab">Alt + Tab</button>
+          <button data-combo="Win">Windows Tuşu</button>
+          <button data-combo="Ctrl+Shift+Esc">Görev Yöneticisi</button>
+          <button data-combo="Win+D">Masaüstünü Göster</button>
+          <button data-combo="Alt+F4">Alt + F4</button>
+          <button data-combo="ReleaseAll">Takılı Tuşları Bırak</button>
+        </div>
+
+        <div id="auth-overlay" class="overlay">
+          <div class="auth-card">
+            <h2 id="auth-heading">Uzak Bilgisayara Bağlan</h2>
+            <p id="auth-status" class="muted">Bağlantı kuruluyor...</p>
+            <form id="auth-form" class="hidden">
+              <input id="auth-password" type="password" placeholder="Erişim şifresi" autocomplete="current-password" />
+              <button type="submit" class="primary-btn">Bağlan</button>
+            </form>
+          </div>
+        </div>
+      </main>
+    </div>
+    <script type="module" src="./viewer/main.ts"></script>
+  </body>
+</html>

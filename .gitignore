@@ -1,0 +1,14 @@
+node_modules/
+dist/
+out/
+release/
+.wrangler/
+.agents/
+.claude/
+.env
+.env.*
+*.log
+*.pem
+*.pfx
+.DS_Store
+Thumbs.db

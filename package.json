@@ -1,0 +1,31 @@
+{
+  "name": "remotecontrol",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "packages/shared",
+    "packages/signal",
+    "packages/host",
+    "packages/web"
+  ],
+  "scripts": {
+    "dev:signal": "npm -w @remotecontrol/signal run dev",
+    "deploy:signal": "npm -w @remotecontrol/signal run deploy",
+    "dev:web": "npm -w @remotecontrol/web run dev",
+    "build:web": "npm -w @remotecontrol/web run build",
+    "dev:host": "npm -w @remotecontrol/host run dev",
+    "build:host": "npm -w @remotecontrol/host run build",
+    "build:all": "npm run build:web && npm run build:host",
+    "dist:win": "npm run build:web && npm -w @remotecontrol/host run build:win",
+    "release": "node scripts/release.mjs",
+    "typecheck": "npm -w @remotecontrol/shared run typecheck && npm -w @remotecontrol/signal run typecheck && npm -w @remotecontrol/web run typecheck && npm -w @remotecontrol/host run typecheck",
+    "test": "npm -w @remotecontrol/shared run test && npm -w @remotecontrol/host run test"
+  },
+  "allowScripts": {
+    "electron@43.7.9": true,
+    "esbuild@0.21.5": true,
+    "esbuild@0.17.19": true,
+    "koffi@2.16.4": true,
+    "workerd@1.20250718.0": true
+  }
+}
