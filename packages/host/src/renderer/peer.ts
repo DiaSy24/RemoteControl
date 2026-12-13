@@ -59,7 +59,7 @@ async function acquireCaptureStream(config: StreamConfig): Promise<MediaStream> 
     videoTrack.onended = () => {
       if (sharedStream === stream) {
         sharedStream = null;
-        if (peers.size > 0) {
+        if ([...peers.values()].some(p => p.authenticated)) {
           void recaptureAndReplace(currentConfig);
         }
       }
@@ -83,16 +83,18 @@ function applyTrackHints(track: MediaStreamTrack, config: StreamConfig): void {
   } catch {}
 }
 
+let capturePending: Promise<MediaStream> | null = null;
 async function ensureStream(config: StreamConfig): Promise<MediaStream> {
   if (sharedStream && sharedStream.getVideoTracks()[0]?.readyState === "live") {
     return sharedStream;
   }
-  sharedStream = await acquireCaptureStream(config);
+  capturePending ??= acquireCaptureStream(config).finally(() => { capturePending = null; });
+  sharedStream = await capturePending;
   return sharedStream;
 }
 
 function stopSharedStreamIfIdle(): void {
-  if (peers.size > 0 || !sharedStream) return;
+  if ([...peers.values()].some(p => p.authenticated) || !sharedStream) return;
   for (const t of sharedStream.getTracks()) {
     try {
       t.stop();
@@ -134,11 +136,13 @@ async function recaptureAndReplace(config: StreamConfig): Promise<void> {
   try {
     const nextStream = await acquireCaptureStream(config);
     sharedStream = nextStream;
+    stopSharedStreamIfIdle();
 
     const nextVideo = nextStream.getVideoTracks()[0] ?? null;
     const nextAudio = nextStream.getAudioTracks()[0] ?? null;
 
     for (const peer of peers.values()) {
+      if (!peer.authenticated) continue;
       if (peer.videoSender && nextVideo) {
         await peer.videoSender.replaceTrack(nextVideo).catch(() => {});
       }
@@ -216,9 +220,23 @@ function attachControlChannel(peer: PeerEntry, channel: RTCDataChannel): void {
     }
 
     if (msg.type === "auth") {
+      if (peer.authenticated) return;
       const res = await window.rc.authenticatePeer(peer.peerId, peer.lanDirect, msg);
+      if (peers.get(peer.peerId) !== peer) return;
       if (res.type === "auth-result" && res.ok) {
         peer.authenticated = true;
+        try {
+          const stream = await ensureStream(currentConfig);
+          if (peers.get(peer.peerId) !== peer) return stopSharedStreamIfIdle();
+          await Promise.all([
+            peer.videoSender!.replaceTrack(stream.getVideoTracks()[0]),
+            peer.audioSender!.replaceTrack(stream.getAudioTracks()[0] ?? null),
+          ]);
+          await applySenderParams(peer, currentConfig);
+        } catch {
+          if (peers.get(peer.peerId) === peer) closePeer(peer.peerId);
+          return;
+        }
       }
       sendControl(peer, res);
       return;
@@ -300,7 +318,7 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
 
   pc.onconnectionstatechange = () => {
     const st = pc.connectionState;
-    if (st === "failed" || st === "closed") {
+    if (peers.get(peerId) === peer && (st === "failed" || st === "closed")) {
       closePeer(peerId);
     }
   };
@@ -318,12 +336,10 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
   const stateCh = pc.createDataChannel(DATA_CHANNEL_INPUT_STATE, { ordered: true });
   attachInputChannel(peer, stateCh);
 
-  const stream = await ensureStream(currentConfig);
-  const videoTrack = stream.getVideoTracks()[0];
-  const audioTrack = stream.getAudioTracks()[0];
-
-  if (videoTrack) {
-    const tx = pc.addTransceiver(videoTrack, { direction: "sendonly", streams: [stream] });
+  // Negotiate both media sections without exposing any capture tracks.
+  const stream = new MediaStream();
+  {
+    const tx = pc.addTransceiver("video", { direction: "sendonly", streams: [stream] });
     peer.videoTransceiver = tx;
     peer.videoSender = tx.sender;
 
@@ -339,18 +355,11 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
     }
   }
 
-  if (audioTrack) {
-    const audioTx = pc.addTransceiver(audioTrack, { direction: "sendonly", streams: [stream] });
-    peer.audioSender = audioTx.sender;
-  } else {
-    // Keep an audio transceiver ready so enabling audio live works via replaceTrack.
-    const audioTx = pc.addTransceiver("audio", { direction: "sendonly" });
-    peer.audioSender = audioTx.sender;
-  }
+  peer.audioSender = pc.addTransceiver("audio", { direction: "sendonly", streams: [stream] }).sender;
 
   const profile = resolveStreamProfile(currentConfig, {
     transport: lanDirect ? "lan-direct" : "wan-p2p",
-    sourceHeight: getSourceHeight(stream),
+    sourceHeight: getSourceHeight(sharedStream),
   });
 
   const offer = await pc.createOffer();
@@ -429,7 +438,7 @@ void initConfig().then(() => {
     if (cmd.type === "apply-stream") {
       void applyStreamConfigLive(cmd.config);
     } else if (cmd.type === "select-screen") {
-      if (peers.size > 0) void recaptureAndReplace(currentConfig);
+      if ([...peers.values()].some(p => p.authenticated)) void recaptureAndReplace(currentConfig);
     } else if (cmd.type === "disconnect-peer") {
       closePeer(cmd.peerId);
     } else if (cmd.type === "disconnect-all") {

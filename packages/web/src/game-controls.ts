@@ -20,14 +20,14 @@ interface GameButtonDef {
 }
 
 const DEFAULT_FPS_LAYOUT: GameButtonDef[] = [
-  { id: "fire", label: "ATEŞ", kind: "mouse", mouseButton: MouseButtonCode.Left, x: 84, y: 66, size: 68 },
-  { id: "aim", label: "NİŞAN", kind: "mouse", mouseButton: MouseButtonCode.Right, x: 72, y: 54, size: 58 },
-  { id: "jump", label: "ZIPLA", kind: "key", code: "Space", x: 86, y: 42, size: 56 },
-  { id: "sprint", label: "KOŞ", kind: "key", code: "ShiftLeft", x: 18, y: 46, size: 50 },
-  { id: "crouch", label: "EĞİL", kind: "key", code: "ControlLeft", x: 74, y: 78, size: 50 },
-  { id: "reload", label: "R", kind: "key", code: "KeyR", x: 64, y: 66, size: 46 },
-  { id: "use", label: "E", kind: "key", code: "KeyE", x: 64, y: 44, size: 46 },
-  { id: "esc", label: "ESC", kind: "key", code: "Escape", x: 92, y: 16, size: 42 },
+  { id: "fire", label: "ATEŞ", kind: "mouse", mouseButton: MouseButtonCode.Left, x: 88, y: 61, size: 68 },
+  { id: "aim", label: "NİŞAN", kind: "mouse", mouseButton: MouseButtonCode.Right, x: 69, y: 58, size: 58 },
+  { id: "jump", label: "ZIPLA", kind: "key", code: "Space", x: 88, y: 40, size: 56 },
+  { id: "sprint", label: "KOŞ", kind: "key", code: "ShiftLeft", x: 14, y: 39, size: 50 },
+  { id: "crouch", label: "EĞİL", kind: "key", code: "ControlLeft", x: 79, y: 77, size: 50 },
+  { id: "reload", label: "R", kind: "key", code: "KeyR", x: 61, y: 74, size: 46 },
+  { id: "use", label: "E", kind: "key", code: "KeyE", x: 65, y: 38, size: 46 },
+  { id: "esc", label: "ESC", kind: "key", code: "Escape", x: 90, y: 14, size: 42 },
 ];
 
 const STORAGE_KEY = "rc:game-layout-v1";

@@ -112,3 +112,26 @@ test("LanServer serves /api/info, /api/ice, and performs direct WebSocket signal
     await server.stop();
   }
 });
+
+test("LanServer remains offline after a port conflict and can retry", async () => {
+  const createServer = () => new LanServer(null, {
+    getInfo: () => ({ deviceId: "TEST", hostName: "Test", screensCount: 1, maxRefreshRate: 60, lanPort: 0 }),
+  }, {
+    onClientJoined() {},
+    onClientLeft() {},
+    onClientSignal() {},
+  });
+  const occupied = createServer();
+  const server = createServer();
+  const port = await occupied.start(0);
+  try {
+    await assert.rejects(server.start(port), { code: "EADDRINUSE" });
+    assert.equal(server.port, 0);
+    await occupied.stop();
+    await server.start(port);
+    assert.equal(server.port, port);
+  } finally {
+    await occupied.stop();
+    await server.stop();
+  }
+});

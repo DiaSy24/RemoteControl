@@ -1,0 +1,45 @@
+* { box-sizing:border-box; -webkit-tap-highlight-color:transparent }
+:root {
+  color-scheme:light dark;
+  --bg:#f5f6f8; --panel:#fff; --line:#dfe3e9; --ink:#1c222c; --muted:#616b7b;
+  --accent:#205dc9; --blue:#245fce; --tint:#e7efff; --danger:#b02b36; --ok:#178058;
+  font:14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  background:var(--bg); color:var(--ink); accent-color:var(--accent);
+}
+@media(prefers-color-scheme:dark) {
+  :root { --bg:#15171b; --panel:#202329; --ink:#f1f3f7; --muted:#a8b0bf; --line:#363b44;
+    --accent:#90b7ff; --tint:#253753; --danger:#ff999f; --ok:#62cf9d }
+}
+body,h1,h2,h3,p { margin:0 }
+button,input,select { font:inherit; color:inherit; min-width:0 }
+button,summary { cursor:pointer; font-weight:600 }
+button {
+  display:inline-flex; align-items:center; justify-content:center; gap:7px;
+  background:var(--panel); border:1px solid var(--line); padding:8px 13px; border-radius:8px;
+  transition:background .15s,color .15s,border-color .15s
+}
+button:hover { background:var(--bg); border-color:var(--muted) }
+button:active { transform:translateY(1px) }
+button:disabled { opacity:.55; cursor:default }
+button.active { background:var(--tint); color:var(--accent); border-color:transparent }
+button.primary,.primary-btn { background:var(--blue); color:white; border-color:transparent }
+button.primary:hover,.primary-btn:hover { background:#194fb3 }
+.danger,.error { color:var(--danger) }
+.hidden { display:none!important }
+.muted,label { color:var(--muted); font-size:13px }
+.icon { width:19px; height:19px; flex:none }
+.field { display:grid; gap:6px; min-width:0 }
+input:not([type=checkbox],[type=range]),select {
+  background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:9px 10px; width:100%
+}
+input[type=checkbox] { width:18px; height:18px; flex:none; cursor:pointer }
+input[type=range] { width:100% }
+:focus-visible { outline:2px solid var(--accent); outline-offset:1px }
+.seg { background:var(--bg); border-radius:9px; padding:4px; display:flex; flex-wrap:wrap; gap:3px }
+.seg button { border:0; background:none; flex:auto; padding:7px; color:var(--muted); font-size:13px }
+.seg button.active { background:var(--panel); color:var(--accent); box-shadow:0 1px 4px #10182920 }
+.brand-icon,.brand-mark,.tb-brand { display:grid; place-items:center; background:var(--blue); color:white; border-radius:10px; width:36px; height:36px }
+.hud { position:absolute; top:10px; left:10px; background:#12161de6; color:white; font-size:12px; border-radius:10px; padding:10px 14px; pointer-events:none; font-variant-numeric:tabular-nums }
+.hud-row { display:flex; gap:16px; justify-content:space-between }
+.hud-label { color:#bdc5d1 }
+@media(prefers-reduced-motion:reduce) { * { transition:none!important } }

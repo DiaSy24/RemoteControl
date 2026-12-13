@@ -1,3 +1,4 @@
+import { icon, escapeHtml } from "../../../../shared/src/ui.js";
 import {
   DATA_CHANNEL_CONTROL,
   DATA_CHANNEL_INPUT_MOVE,
@@ -51,6 +52,10 @@ const btnFullscreen = document.getElementById("btn-fullscreen")!;
 const btnDisconnect = document.getElementById("btn-disconnect")!;
 
 hostTitleEl.textContent = targetName;
+document.querySelectorAll<HTMLElement>("[data-icon]").forEach(el => {
+  el.insertAdjacentHTML("afterbegin", icon(el.dataset.icon as Parameters<typeof icon>[0]));
+  el.title ||= el.getAttribute("aria-label") || "";
+});
 
 let ws: WebSocket | null = null;
 let pc: RTCPeerConnection | null = null;
@@ -58,6 +63,12 @@ let controlCh: RTCDataChannel | null = null;
 let moveCh: RTCDataChannel | null = null;
 let stateCh: RTCDataChannel | null = null;
 let authenticated = false;
+let incomingStream: MediaStream | undefined;
+function playStream(): void {
+  if (!authenticated || !incomingStream) return;
+  videoEl.srcObject = incomingStream;
+  void videoEl.play().catch(() => {});
+}
 let lanDirect = Boolean(lanAddress);
 let screens: ScreenInfo[] = [];
 let activeScreenId = "";
@@ -79,7 +90,7 @@ let pendingRelDy = 0;
 let relFlushScheduled = false;
 
 function resumeStorageKey(): string {
-  return `rc:resume:${deviceId || lanAddress}`;
+  return `rc:resume:${lanAddress ? `${lanAddress}:${lanPort}` : signalUrl}:${deviceId}`;
 }
 
 function sendControl(msg: ClientControlMessage): void {
@@ -153,7 +164,7 @@ function scheduleRelativeFlush(): void {
 function renderStreamDrawer(): void {
   const st = streamConfig;
   drawerEl.innerHTML = `
-    <h3>Canlı Yayın Ayarları</h3>
+    <h3>Yayın ayarları</h3>
     <div>
       <label>Kare Hızı (FPS)</label>
       <div class="seg">
@@ -198,18 +209,18 @@ function renderStreamDrawer(): void {
               ${screens
                 .map(
                   (sc) =>
-                    `<option value="${sc.id}" ${sc.id === activeScreenId ? "selected" : ""}>${sc.name} (${sc.refreshRate}Hz)</option>`,
+                    `<option value="${escapeHtml(sc.id)}" ${sc.id === activeScreenId ? "selected" : ""}>${escapeHtml(sc.name)} (${sc.refreshRate}Hz)</option>`,
                 )
                 .join("")}
             </select>
           </div>`
         : ""
     }
-    <label style="display:flex;align-items:center;gap:8px;color:#e2e8f0">
-      <input id="dr-audio" type="checkbox" ${st.audio ? "checked" : ""} /> Sistem Sesi (Opus Stereo)
+    <label style="display:flex;align-items:center;gap:8px;color:var(--ink)">
+      <input id="dr-audio" type="checkbox" ${st.audio ? "checked" : ""} /> Sistem sesi
     </label>
-    <label style="display:flex;align-items:center;gap:8px;color:#e2e8f0">
-      <input id="dr-lowlat" type="checkbox" ${st.lowLatencyPlayout ? "checked" : ""} /> Sıfır Tampon Oynatma (Oyun)
+    <label style="display:flex;align-items:center;gap:8px;color:var(--ink)">
+      <input id="dr-lowlat" type="checkbox" ${st.lowLatencyPlayout ? "checked" : ""} /> Düşük gecikme
     </label>
   `;
 
@@ -246,6 +257,9 @@ function handleHostControl(msg: HostControlMessage): void {
     case "auth-result":
       if (msg.ok) {
         authenticated = true;
+        authPasswordInput.value = "";
+        playStream();
+        videoEl.focus();
         authOverlay.classList.add("hidden");
         if (msg.resumeToken) {
           try { localStorage.setItem(resumeStorageKey(), msg.resumeToken); } catch {}
@@ -255,11 +269,13 @@ function handleHostControl(msg: HostControlMessage): void {
         if (msg.streamConfig) streamConfig = msg.streamConfig;
         if (msg.blackout) blackoutState = msg.blackout;
         if (pc) applyLowLatencyPlayout(pc, streamConfig.lowLatencyPlayout);
-        transportBadge.textContent = lanDirect ? "LAN Direct" : "WAN P2P";
+        transportBadge.textContent = lanDirect ? "Yerel ağ" : "İnternet";
         transportBadge.className = `pill ${lanDirect ? "green" : "cyan"}`;
         renderStreamDrawer();
       } else {
         authenticated = false;
+        authPasswordInput.value = "";
+        localStorage.removeItem(resumeStorageKey());
         authStatus.textContent = msg.error ?? "Şifre hatalı";
         authForm.classList.remove("hidden");
         authPasswordInput.focus();
@@ -288,13 +304,38 @@ function handleHostControl(msg: HostControlMessage): void {
   }
 }
 
+const retry = document.getElementById("retry")!;
+retry.onclick = () => location.reload();
+function disconnected(message = "Bağlantı kesildi."): void {
+  if (!retry.classList.contains("hidden")) return;
+  authenticated = false;
+  clearTimeout(connectTimer);
+  clearInterval(statsTimer);
+  clearInterval(clipboardTimer);
+  cancelAnimationFrame(padFrame);
+  if (document.pointerLockElement) document.exitPointerLock();
+  pc?.close();
+  pc = null;
+  ws?.close();
+  ws = null;
+  incomingStream = undefined;
+  videoEl.srcObject = null;
+  authOverlay.classList.remove("hidden");
+  authForm.classList.add("hidden");
+  authStatus.textContent = message;
+  transportBadge.textContent = "Çevrimdışı";
+  transportBadge.className = "pill";
+  retry.classList.remove("hidden");
+}
+
 async function connect(): Promise<void> {
   const wsUrl = lanAddress
     ? `ws://${lanAddress}:${lanPort}/ws?role=client`
     : `${signalUrl.replace(/^http/i, "ws").replace(/\/+$/, "")}/ws?deviceId=${encodeURIComponent(deviceId)}&role=client${accessToken ? `&token=${encodeURIComponent(accessToken)}` : ""}`;
 
   if (!lanAddress && !signalUrl) {
-    authStatus.textContent = "Bağlantı adresi (LAN IP veya Sinyal URL) belirtilmedi.";
+    clearTimeout(connectTimer);
+    authStatus.textContent = "Bilgisayar veya sunucu adresi eksik.";
     return;
   }
 
@@ -310,15 +351,25 @@ async function connect(): Promise<void> {
   ws = socket;
 
   socket.onmessage = async (ev) => {
+    if (socket !== ws) return;
     const msg = JSON.parse(String(ev.data)) as SignalMessage;
     if (msg.type === "host-offline") {
-      authStatus.textContent = "Uzak bilgisayar çevrimdışı.";
+      disconnected("Uzak bilgisayar çevrimdışı.");
       return;
     }
+    if (msg.type === "bye") return disconnected(msg.reason);
     if (msg.type === "offer") {
       lanDirect = Boolean(msg.lanDirect || lanAddress);
       const conn = new RTCPeerConnection({ iceServers });
+      authenticated = false;
+      videoEl.srcObject = null;
+      incomingStream = undefined;
+      authOverlay.classList.remove("hidden");
+      pc?.close();
       pc = conn;
+      conn.onconnectionstatechange = () => {
+        if (pc === conn && ["failed", "disconnected"].includes(conn.connectionState)) disconnected();
+      };
 
       conn.onicecandidate = (e) => {
         if (e.candidate && ws?.readyState === WebSocket.OPEN) {
@@ -328,8 +379,9 @@ async function connect(): Promise<void> {
 
       conn.ontrack = (e) => {
         if (e.streams[0]) {
-          videoEl.srcObject = e.streams[0];
-          void videoEl.play().catch(() => {});
+          if (pc !== conn) return;
+          incomingStream = e.streams[0];
+          playStream();
         }
         applyLowLatencyPlayout(conn, streamConfig.lowLatencyPlayout);
       };
@@ -338,7 +390,9 @@ async function connect(): Promise<void> {
         const ch = e.channel;
         if (ch.label === DATA_CHANNEL_CONTROL) {
           controlCh = ch;
+          ch.onclose = () => { if (pc === conn) disconnected(); };
           ch.onopen = () => {
+            clearTimeout(connectTimer);
             const savedToken = localStorage.getItem(resumeStorageKey()) || undefined;
             if (presetPassword || savedToken) {
               sendControl({
@@ -354,7 +408,7 @@ async function connect(): Promise<void> {
             }
           };
           ch.onmessage = (m) => {
-            if (typeof m.data === "string") {
+            if (pc === conn && typeof m.data === "string") {
               handleHostControl(JSON.parse(m.data) as HostControlMessage);
             }
           };
@@ -374,9 +428,8 @@ async function connect(): Promise<void> {
     }
   };
 
-  socket.onerror = () => {
-    authStatus.textContent = "Bağlantı kurulamadı. Host uygulamasının açık olduğundan ve aynı ağda olduğunuzdan emin olun.";
-  };
+  socket.onerror = () => { if (!authenticated) disconnected("Bağlantı kurulamadı."); };
+  socket.onclose = () => { if (!authenticated) disconnected(); };
 }
 
 // --- Input Binding (Absolute + Pointer Lock Relative + Side Buttons + Scancodes) ---
@@ -384,7 +437,7 @@ async function connect(): Promise<void> {
 videoEl.addEventListener("contextmenu", (e) => e.preventDefault());
 
 videoEl.addEventListener("mousemove", (e) => {
-  if (!authenticated) return;
+  if (!authenticated || menuOpen()) return;
   if (document.pointerLockElement === videoEl) {
     pendingRelDx += e.movementX;
     pendingRelDy += e.movementY;
@@ -395,8 +448,15 @@ videoEl.addEventListener("mousemove", (e) => {
   }
 });
 
+const buttons = new Set<number>();
+const keys = new Set<string>();
+function menuOpen(): boolean {
+  return !drawerEl.classList.contains("hidden") || !keysMenuEl.classList.contains("hidden");
+}
 videoEl.addEventListener("mousedown", (e) => {
-  if (!authenticated) return;
+  if (!authenticated || menuOpen()) return;
+  buttons.add(e.button);
+  videoEl.focus();
   e.preventDefault();
   const rel = document.pointerLockElement === videoEl;
   const pt = rel ? { x: 0, y: 0 } : videoNormCoords(e.clientX, e.clientY);
@@ -407,7 +467,7 @@ videoEl.addEventListener("mousedown", (e) => {
 });
 
 window.addEventListener("mouseup", (e) => {
-  if (!authenticated) return;
+  if (!authenticated || !buttons.delete(e.button)) return;
   const rel = document.pointerLockElement === videoEl;
   const pt = rel ? { x: 0, y: 0 } : videoNormCoords(e.clientX, e.clientY);
   sendInput(
@@ -419,7 +479,7 @@ window.addEventListener("mouseup", (e) => {
 videoEl.addEventListener(
   "wheel",
   (e) => {
-    if (!authenticated) return;
+    if (!authenticated || menuOpen()) return;
     e.preventDefault();
     sendInput({ type: "wheel", deltaX: e.deltaX, deltaY: e.deltaY }, false);
   },
@@ -427,6 +487,7 @@ videoEl.addEventListener(
 );
 
 window.addEventListener("keydown", (e) => {
+  if (!authenticated || menuOpen() || (e.target as Element)?.closest?.("button,select,input")) return;
   if (e.ctrlKey && e.altKey && e.code === "KeyG") {
     e.preventDefault();
     togglePointerLock();
@@ -442,13 +503,13 @@ window.addEventListener("keydown", (e) => {
     void window.rc?.toggleFullscreen();
     return;
   }
-  if (!authenticated || !authOverlay.classList.contains("hidden")) return;
+  keys.add(e.code);
   e.preventDefault();
   sendInput({ type: "key", code: e.code, down: true }, true);
 });
 
 window.addEventListener("keyup", (e) => {
-  if (!authenticated || !authOverlay.classList.contains("hidden")) return;
+  if (!authenticated || !keys.delete(e.code)) return;
   e.preventDefault();
   sendInput({ type: "key", code: e.code, down: false }, true);
 });
@@ -479,7 +540,7 @@ function pollGamepads(): void {
   const active = pads.find((p) => p && p.connected) ?? null;
   gamepadBadge.classList.toggle("hidden", !active);
 
-  if (active && authenticated) {
+  if (active && authenticated && !menuOpen()) {
     let buttons = 0;
     const b = active.buttons;
     if (b[0]?.pressed) buttons |= GamepadButtonMask.A;
@@ -511,9 +572,9 @@ function pollGamepads(): void {
       sendInput({ type: "gamepad", padIndex: active.index, buttons, lx, ly, rx, ry, lt, rt }, false);
     }
   }
-  requestAnimationFrame(pollGamepads);
+  padFrame = requestAnimationFrame(pollGamepads);
 }
-requestAnimationFrame(pollGamepads);
+let padFrame = requestAnimationFrame(pollGamepads);
 
 // --- Telemetry HUD (requestVideoFrameCallback + RTCStatsReport) ---
 if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
@@ -530,7 +591,7 @@ if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
   (videoEl as HTMLVideoElement & { requestVideoFrameCallback: (cb: () => void) => void }).requestVideoFrameCallback(onFrame);
 }
 
-setInterval(async () => {
+const statsTimer = setInterval(async () => {
   if (!pc || !hudVisible) return;
   try {
     const report = await pc.getStats();
@@ -569,18 +630,15 @@ setInterval(async () => {
     });
 
     hudEl.innerHTML = `
-      <div class="hud-row"><span class="hud-label">Bağlantı</span><span class="hud-val">${lanDirect ? "LAN Direct" : "WAN P2P"}</span></div>
-      <div class="hud-row"><span class="hud-label">FPS (Gerçek/Hedef)</span><span class="hud-val">${currentRenderFps} / ${streamConfig.fps}</span></div>
-      <div class="hud-row"><span class="hud-label">Bit Hızı</span><span class="hud-val">${bitrateMbps.toFixed(1)} Mbps</span></div>
-      <div class="hud-row"><span class="hud-label">RTT / Jitter</span><span class="hud-val">${rttMs.toFixed(1)} ms / ${jitterMs.toFixed(1)} ms</span></div>
-      <div class="hud-row"><span class="hud-label">Paket Kaybı / Düşen</span><span class="hud-val">${lossPct.toFixed(2)}% / ${dropped}</span></div>
-      <div class="hud-row"><span class="hud-label">Çözünürlük / Kodek</span><span class="hud-val">${videoEl.videoWidth}×${videoEl.videoHeight} ${codecName}</span></div>
+          <div class="hud-row"><span>${currentRenderFps} FPS · ${bitrateMbps.toFixed(1)} Mbps · ${rttMs.toFixed(0)} ms</span></div>
+          <div class="hud-label">${videoEl.videoWidth} × ${videoEl.videoHeight} · ${escapeHtml(codecName)}</div>
+          <div class="hud-label">Kayıp %${lossPct.toFixed(1)} · ${dropped} kare · ${jitterMs.toFixed(1)} ms sapma</div>
     `;
   } catch {}
 }, 1000);
 
 // --- Clipboard sync (viewer -> host) ---
-setInterval(async () => {
+const clipboardTimer = setInterval(async () => {
   if (!authenticated || !window.rc) return;
   try {
     const text = await window.rc.readClipboardText();
@@ -597,13 +655,18 @@ authForm.onsubmit = (e) => {
   sendControl({ type: "auth", password: authPasswordInput.value, clientName: "Desktop Viewer" });
 };
 
-btnPointerLock.onclick = () => togglePointerLock();
+btnPointerLock.onclick = () => { if (authenticated) { videoEl.focus(); togglePointerLock(); } };
 btnHud.onclick = () => toggleHud();
 btnStreamPanel.onclick = () => {
+  keysMenuEl.classList.add("hidden");
   drawerEl.classList.toggle("hidden");
   btnStreamPanel.classList.toggle("active", !drawerEl.classList.contains("hidden"));
 };
-btnKeys.onclick = () => keysMenuEl.classList.toggle("hidden");
+btnKeys.onclick = () => {
+  drawerEl.classList.add("hidden");
+  btnStreamPanel.classList.remove("active");
+  keysMenuEl.classList.toggle("hidden");
+};
 btnBlackout.onclick = () => sendControl({ type: "blackout-set", active: !blackoutState?.active, lockInput: true });
 btnFullscreen.onclick = () => void window.rc?.toggleFullscreen();
 btnDisconnect.onclick = () => {
@@ -630,4 +693,5 @@ keysMenuEl.querySelectorAll<HTMLButtonElement>("[data-combo]").forEach((btn) => 
   };
 });
 
-void connect();
+const connectTimer = setTimeout(() => disconnected("Bağlantı zaman aşımına uğradı."), 25000);
+void connect().catch(() => disconnected("Bağlantı adresini kontrol edin."));

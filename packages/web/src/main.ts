@@ -1,3 +1,4 @@
+import { escapeHtml, icon } from "../../shared/src/ui.js";
 import "./styles.css";
 import {
   DEFAULT_STREAM_CONFIG,
@@ -32,7 +33,8 @@ interface LanHostInfo {
 }
 
 let lanInfo: LanHostInfo | null = null;
-let connectMode: "lan" | "wan" = "lan";
+let connectMode: "lan" | "wan" = urlParams.get("deviceId") ? "wan" : "lan";
+const drafts = new Map<string, string>();
 let connected = isDemo;
 let authenticated = isDemo;
 let statusMessage = "";
@@ -51,7 +53,7 @@ let sheetVisible = false;
 let kbVisible = false;
 let gamepadName: string | null = null;
 let latestStats: TelemetrySnapshot = {
-  transportLabel: "LAN Direct",
+  transportLabel: "Yerel ağ",
   renderFps: 60,
   targetFps: 60,
   bitrateMbps: 31.4,
@@ -77,7 +79,7 @@ async function detectLanOrigin(): Promise<void> {
       const data = (await res.json()) as LanHostInfo;
       if (data.lanDirect && data.deviceId) {
         lanInfo = data;
-        connectMode = "lan";
+        if (!urlParams.get("deviceId")) connectMode = "lan";
       }
     }
   } catch {}
@@ -92,19 +94,19 @@ function renderConnectScreen(): void {
     <div class="connect-screen">
       <form id="connect-form" class="connect-card">
         <div class="brand-row">
-          <div class="brand-icon">RC</div>
+          <div class="brand-icon">${icon("devices")}</div>
           <div>
             <h1>RemoteControl</h1>
-            <p>60–120 FPS Düşük Gecikmeli Uzaktan Kontrol</p>
+            <p>Bilgisayara bağlan</p>
           </div>
         </div>
 
         ${
-          lanInfo
+          lanInfo && connectMode === "lan"
             ? `<div class="lan-banner">
                 <div>
-                  <strong>${lanInfo.hostName}</strong> bulundu (LAN Doğrudan)<br/>
-                  <span>${lanInfo.screensCount} Ekran • ${lanInfo.maxRefreshRate} Hz • &lt;1ms sinyal</span>
+                  <strong>${escapeHtml(lanInfo.hostName)}</strong><br/>
+                  <span>${lanInfo.screensCount} ekran · ${lanInfo.maxRefreshRate} Hz</span>
                 </div>
                 <span class="bar-pill">LAN</span>
               </div>`
@@ -112,39 +114,47 @@ function renderConnectScreen(): void {
         }
 
         <div class="seg">
-          <button type="button" data-cmode="lan" class="${connectMode === "lan" ? "active" : ""}">Aynı Ağ (LAN Doğrudan)</button>
-          <button type="button" data-cmode="wan" class="${connectMode === "wan" ? "active" : ""}">İnternet (Cihaz Kodu)</button>
+          <button type="button" data-cmode="lan" class="${connectMode === "lan" ? "active" : ""}">Yerel ağ</button>
+          <button type="button" data-cmode="wan" class="${connectMode === "wan" ? "active" : ""}">İnternet</button>
         </div>
 
         ${
           connectMode === "lan"
             ? `<div class="field">
-                <label>Host LAN Adresi</label>
-                <input id="in-lan-url" type="text" value="${defaultLanUrl}" placeholder="http://192.168.1.42:48210" required />
+                <label>Bilgisayar adresi</label>
+                <input id="in-lan-url" type="text" value="${escapeHtml(defaultLanUrl)}" placeholder="http://192.168.1.42:48210" required />
               </div>`
             : `<div class="field">
                 <label>Cihaz Kodu</label>
-                <input id="in-device-id" type="text" value="${defaultDeviceId}" placeholder="RC7X-94KP" required />
+                <input id="in-device-id" type="text" value="${escapeHtml(defaultDeviceId)}" placeholder="RC7X-94KP" required />
               </div>
               <div class="field">
-                <label>Sinyal Sunucusu URL</label>
-                <input id="in-signal-url" type="text" value="${defaultSignalUrl}" placeholder="https://remotecontrol-signal.workers.dev" required />
+                <label>Sunucu adresi</label>
+                <input id="in-signal-url" type="text" value="${escapeHtml(defaultSignalUrl)}" placeholder="https://remotecontrol-signal.workers.dev" required />
               </div>`
         }
 
         <div class="field">
           <label>Erişim Şifresi</label>
-          <input id="in-password" type="password" placeholder="Host üzerindeki şifre" autocomplete="current-password" />
+          <input id="in-password" type="password" placeholder="Bilgisayarın erişim şifresi" autocomplete="current-password" />
         </div>
 
-        <button type="submit" class="primary-btn" id="btn-connect">Bağlan ve Başlat</button>
-        <div class="status-line ${statusIsError ? "error" : ""}" id="connect-status">${statusMessage}</div>
+        <button type="submit" class="primary-btn" id="btn-connect">${statusIsError ? "Yeniden bağlan" : "Bağlan"} ${icon("exit")}</button>
+        <div role="status" class="status-line ${statusIsError ? "error" : ""}" id="connect-status">${escapeHtml(statusMessage)}</div>
       </form>
     </div>
   `;
+  root.querySelectorAll<HTMLInputElement>("input").forEach(input => {
+    if (drafts.has(input.id)) input.value = drafts.get(input.id)!;
+    input.oninput = () => drafts.set(input.id, input.value);
 
+    input.closest(".field")!.querySelector("label")!.htmlFor = input.id;
+  });
   root.querySelectorAll<HTMLButtonElement>("[data-cmode]").forEach((btn) => {
     btn.onclick = () => {
+      if (peer) stopSession();
+      statusIsError = false;
+      statusMessage = "";
       connectMode = btn.dataset.cmode as "lan" | "wan";
       renderConnectScreen();
     };
@@ -169,22 +179,15 @@ function renderConnectScreen(): void {
 
 function renderHudContent(hudEl: HTMLElement): void {
   const s = latestStats;
-  hudEl.innerHTML = `
-    <div class="hud-row"><span class="hud-label">Yol</span><span class="hud-val">${s.transportLabel}</span></div>
-    <div class="hud-row"><span class="hud-label">FPS</span><span class="hud-val">${s.renderFps} / ${s.targetFps}</span></div>
-    <div class="hud-row"><span class="hud-label">Bit Hızı</span><span class="hud-val">${s.bitrateMbps.toFixed(1)} Mbps</span></div>
-    <div class="hud-row"><span class="hud-label">RTT / Jitter</span><span class="hud-val">${s.rttMs.toFixed(1)}ms / ${s.jitterMs.toFixed(1)}ms</span></div>
-    <div class="hud-row"><span class="hud-label">Kayıp / Düşen</span><span class="hud-val">${s.packetLossPct.toFixed(2)}% / ${s.droppedFrames}</span></div>
-    <div class="hud-row"><span class="hud-label">Video</span><span class="hud-val">${s.width}×${s.height} ${s.codec}</span></div>
-  `;
+  hudEl.textContent = `${s.renderFps} FPS · ${s.bitrateMbps.toFixed(1)} Mbps · ${s.rttMs.toFixed(0)} ms`;
 }
 
 function renderSheetContent(sheetEl: HTMLElement): void {
   const st = streamConfig;
   sheetEl.innerHTML = `
     <div class="sheet-head">
-      <h3>Canlı Yayın & Oyun Ayarları</h3>
-      <button class="bar-btn" id="btn-close-sheet">✕</button>
+      <h3>Yayın ayarları</h3>
+      <button class="bar-btn" aria-label="Kapat" id="btn-close-sheet">✕</button>
     </div>
 
     <div class="field">
@@ -197,7 +200,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
     </div>
 
     <div class="field">
-      <label>Mod (Kodlayıcı Önceliği)</label>
+      <label>Yayın profili</label>
       <div class="seg">
         <button data-mode="gaming" class="${st.contentMode === "gaming" ? "active" : ""}">Oyun</button>
         <button data-mode="balanced" class="${st.contentMode === "balanced" ? "active" : ""}">Dengeli</button>
@@ -206,12 +209,12 @@ function renderSheetContent(sheetEl: HTMLElement): void {
     </div>
 
     <div class="field">
-      <label>Bit Hızı Tavanı: <strong>${st.preset === "auto" ? "Otomatik (LAN 30-40 Mbps)" : `${st.maxBitrateMbps} Mbps`}</strong></label>
+      <label>En yüksek bit hızı: <strong>${st.preset === "auto" ? "Otomatik" : `${st.maxBitrateMbps} Mbps`}</strong></label>
       <input id="sh-bitrate" type="range" min="2" max="60" value="${st.maxBitrateMbps}" />
     </div>
 
     <div class="field">
-      <label>Kodek & Ölçek</label>
+      <label>Kodek ve ölçek</label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
         <select id="sh-codec">
           ${STREAM_CODEC_OPTIONS.map(
@@ -234,7 +237,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
               ${screens
                 .map(
                   (sc) =>
-                    `<option value="${sc.id}" ${sc.id === activeScreenId ? "selected" : ""}>${sc.name} (${sc.refreshRate}Hz)</option>`,
+                    `<option value="${escapeHtml(sc.id)}" ${sc.id === activeScreenId ? "selected" : ""}>${escapeHtml(sc.name)} (${sc.refreshRate}Hz)</option>`,
                 )
                 .join("")}
             </select>
@@ -243,15 +246,15 @@ function renderSheetContent(sheetEl: HTMLElement): void {
     }
 
     <label class="sheet-row">
-      <span>Sistem Sesi (Opus Stereo)</span>
+      <span>Sistem sesi</span>
       <input id="sh-audio" type="checkbox" ${st.audio ? "checked" : ""} />
     </label>
     <label class="sheet-row">
-      <span>Sıfır Tampon Oynatma (Oyun)</span>
+      <span>Düşük gecikme</span>
       <input id="sh-lowlat" type="checkbox" ${st.lowLatencyPlayout ? "checked" : ""} />
     </label>
     <label class="sheet-row">
-      <span>Gizlilik Karartması (Blackout)</span>
+      <span>Gizlilik ekranı</span>
       <input id="sh-blackout" type="checkbox" ${blackoutState?.active ? "checked" : ""} />
     </label>
     ${
@@ -264,6 +267,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
   sheetEl.querySelector<HTMLButtonElement>("#btn-close-sheet")!.onclick = () => {
     sheetVisible = false;
     sheetEl.classList.add("hidden");
+    document.getElementById("btn-stream")?.classList.remove("active");
   };
 
   const applyCfg = (partial: Partial<StreamConfig>) => {
@@ -304,6 +308,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
   const btnEditGame = sheetEl.querySelector<HTMLButtonElement>("#btn-edit-game");
   if (btnEditGame) {
     btnEditGame.onclick = () => {
+      document.getElementById("btn-stream")?.classList.remove("active");
       sheetVisible = false;
       sheetEl.classList.add("hidden");
       gameOverlay?.setEditMode(true);
@@ -318,23 +323,23 @@ function mountSessionStage(): HTMLVideoElement {
         isDemo
           ? `<div class="demo-backdrop">
               <div class="demo-grid">
-                <div style="font-size:28px;font-weight:800;color:#38bdf8;letter-spacing:-.02em">RemoteControl Canlı Yayın Önizlemesi</div>
-                <div style="margin-top:8px;font-size:14px">2560×1440 • 60 FPS • LAN Direct • Donanım H.264 • 2.1 ms RTT</div>
+                <div style="font-size:20px;font-weight:600">Yayın önizlemesi</div>
+                <div style="margin-top:6px;font-size:13px">2560 × 1440 · 60 FPS</div>
               </div>
             </div>`
           : ""
       }
-      <video id="stage-video" autoplay playsinline></video>
+      <video id="stage-video" tabindex="-1" autoplay playsinline></video>
+      <button class="bar-btn" id="toggle-bar" title="Araç çubuğunu aç veya gizle" aria-expanded="true">${icon("menu")}</button>
 
-      <div class="float-bar">
+      <div class="float-bar" role="toolbar" aria-label="Oturum kontrolleri">
         <span class="bar-pill" id="pill-net">${latestStats.transportLabel}</span>
-        <span class="bar-pill hidden" id="pill-pad">🎮 Kol</span>
-        <button class="bar-btn" id="btn-plock">🎯 FPS Fare</button>
-        <button class="bar-btn" id="btn-game-pad">🎮 Oyun Tuşları</button>
-        <button class="bar-btn ${hudVisible ? "active" : ""}" id="btn-hud">📊 HUD</button>
-        <button class="bar-btn" id="btn-kb">⌨️ Klavye</button>
-        <button class="bar-btn" id="btn-stream">⚙️ Yayın</button>
-        <button class="bar-btn danger" id="btn-exit">Çıkış</button>
+        <span class="bar-pill hidden" id="pill-pad">Kol</span>
+        ${[
+          ["plock", "mouse", "Oyun faresi"], ["game-pad", "pad", "Oyun tuşları"],
+          ["hud", "chart", "Performans"], ["kb", "keys", "Klavye"],
+          ["stream", "stream", "Yayın"], ["exit", "exit", "Çıkış"],
+        ].map(([id, glyph, label]) => `<button class="bar-btn ${id === "exit" ? "danger" : ""} ${id === "hud" && hudVisible ? "active" : ""}" id="btn-${id}" title="${label}" aria-label="${label}">${icon(glyph as Parameters<typeof icon>[0])}<span>${label}</span></button>`).join("")}
       </div>
 
       <div id="web-hud" class="hud ${hudVisible ? "" : "hidden"}"></div>
@@ -343,7 +348,7 @@ function mountSessionStage(): HTMLVideoElement {
       <form id="web-kb-bar" class="kb-bar hidden">
         <input id="web-kb-input" type="text" placeholder="Uzak bilgisayara yazılacak metin..." autocomplete="off" />
         <button type="submit" class="bar-btn active">Gönder</button>
-        <button type="button" class="bar-btn" id="btn-kb-close">✕</button>
+        <button type="button" class="bar-btn" aria-label="Kapat" id="btn-kb-close">✕</button>
       </form>
     </div>
   `;
@@ -355,21 +360,27 @@ function mountSessionStage(): HTMLVideoElement {
   const kbForm = document.getElementById("web-kb-bar") as HTMLFormElement;
   const kbInput = document.getElementById("web-kb-input") as HTMLInputElement;
   const pillPad = document.getElementById("pill-pad")!;
-
+  const toggle = document.getElementById("toggle-bar")!;
+  toggle.onclick = () => {
+    const hidden = root.querySelector(".float-bar")!.classList.toggle("hidden");
+    toggle.setAttribute("aria-expanded", String(!hidden));
+  };
   renderHudContent(hudEl);
   renderSheetContent(sheetEl);
 
   pointer = new PointerController(
     video,
     (ev, rel) => peer?.sendInput(ev, rel),
-    () => authenticated,
+    () => authenticated && !sheetVisible && !kbVisible,
   );
 
-  gameOverlay = new MobileGameOverlay(gameEl, (ev, rel) => peer?.sendInput(ev, rel));
+  gameOverlay = new MobileGameOverlay(gameEl, (ev, rel) => {
+    if (!sheetVisible && !kbVisible) peer?.sendInput(ev, rel);
+  });
 
   gamepadPoller = new WebGamepadPoller(
     (ev, rel) => peer?.sendInput(ev, rel),
-    () => authenticated,
+    () => authenticated && !sheetVisible && !kbVisible,
     (name) => {
       gamepadName = name;
       pillPad.classList.toggle("hidden", !gamepadName);
@@ -391,18 +402,24 @@ function mountSessionStage(): HTMLVideoElement {
   statsTracker.start();
 
   // Desktop scancode keyboard
+  const held = new Set<string>();
   window.onkeydown = (e) => {
-    if (!authenticated || kbVisible) return;
+    if (!authenticated || kbVisible || sheetVisible || (e.target as Element)?.closest?.("button,input,select")) return;
+    held.add(e.code);
     e.preventDefault();
     peer?.sendInput({ type: "key", code: e.code, down: true }, true);
   };
   window.onkeyup = (e) => {
-    if (!authenticated || kbVisible) return;
+    if (!held.delete(e.code) || !authenticated) return;
     e.preventDefault();
     peer?.sendInput({ type: "key", code: e.code, down: false }, true);
   };
 
-  document.getElementById("btn-plock")!.onclick = () => pointer?.togglePointerLock();
+  document.getElementById("btn-plock")!.onclick = () => {
+    if (sheetVisible || kbVisible) return;
+    video.focus();
+    pointer?.togglePointerLock();
+  };
   document.getElementById("btn-game-pad")!.onclick = (e) => {
     const on = gameOverlay!.toggle();
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", on);
@@ -415,12 +432,23 @@ function mountSessionStage(): HTMLVideoElement {
     if (hudVisible) renderHudContent(hudEl);
   };
   document.getElementById("btn-stream")!.onclick = (e) => {
+    if (!sheetVisible) {
+      kbVisible = false;
+      kbForm.classList.add("hidden");
+      peer?.sendControl({ type: "release-all-input" });
+      held.clear();
+    }
     sheetVisible = !sheetVisible;
     sheetEl.classList.toggle("hidden", !sheetVisible);
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", sheetVisible);
     if (sheetVisible) renderSheetContent(sheetEl);
   };
   document.getElementById("btn-kb")!.onclick = () => {
+    if (sheetVisible) document.getElementById("btn-close-sheet")?.click();
+    if (!kbVisible) {
+      peer?.sendControl({ type: "release-all-input" });
+      held.clear();
+    }
     kbVisible = !kbVisible;
     kbForm.classList.toggle("hidden", !kbVisible);
     if (kbVisible) kbInput.focus();
@@ -437,11 +465,9 @@ function mountSessionStage(): HTMLVideoElement {
     }
   };
   document.getElementById("btn-exit")!.onclick = () => {
-    peer?.disconnect();
-    statsTracker?.stop();
-    gamepadPoller?.stop();
-    connected = false;
-    authenticated = false;
+    stopSession();
+    statusMessage = "";
+    statusIsError = false;
     renderConnectScreen();
   };
 
@@ -458,23 +484,58 @@ function mountSessionStage(): HTMLVideoElement {
   return video;
 }
 
+let timeout: ReturnType<typeof setTimeout>;
+function stopSession(): void {
+  clearTimeout(timeout);
+  authenticated = connected = kbVisible = sheetVisible = hudVisible = false;
+  const previous = peer;
+  peer = null;
+  previous?.disconnect();
+  pointer?.dispose();
+  statsTracker?.stop();
+  gamepadPoller?.stop();
+  pointer = gameOverlay = statsTracker = gamepadPoller = null;
+  window.onkeydown = window.onkeyup = null;
+  drafts.delete("in-password");
+  screens = [];
+  blackoutState = null;
+  activeScreenId = "";
+  streamConfig = { ...DEFAULT_STREAM_CONFIG };
+}
+
+function fail(reason: string): void {
+  stopSession();
+  statusMessage = reason;
+  statusIsError = true;
+  renderConnectScreen();
+}
+
 function startSession(opts: {
   baseUrl: string;
   deviceId?: string;
   password?: string;
   lanDirect: boolean;
 }): void {
+  if (peer) return;
+  for (const input of root.querySelectorAll("input")) {
+    if (input.type !== "password") drafts.set(input.id, input.value);
+  }
+  timeout = setTimeout(() => fail("Bağlantı zaman aşımına uğradı."), 25000);
   statusIsError = false;
   statusMessage = "Bağlanılıyor...";
   const stEl = document.getElementById("connect-status");
   if (stEl) stEl.textContent = statusMessage;
+  document.querySelector<HTMLButtonElement>("#btn-connect")!.disabled = true;
 
   let videoEl: HTMLVideoElement | null = null;
-  const resumeKey = `rc:web-resume:${opts.deviceId || opts.baseUrl}`;
+  let pendingStream: MediaStream | undefined;
+  const resumeKey = `rc:web-resume:${opts.baseUrl}:${opts.deviceId || ""}`;
   const savedToken = !opts.password ? localStorage.getItem(resumeKey) || undefined : undefined;
 
-  peer = new RemotePeerClient({
+  const client = new RemotePeerClient({
     onStatus: (st, detail) => {
+      if (peer !== client) return;
+      if (["error","offline","closed","failed","disconnected"].includes(st)) return fail(detail || "Bağlantı kesildi");
       if (!connected) {
         statusMessage = detail ?? st;
         statusIsError = st === "error" || st === "offline";
@@ -486,17 +547,19 @@ function startSession(opts: {
       }
     },
     onStream: (stream) => {
-      if (!videoEl) {
-        connected = true;
-        videoEl = mountSessionStage();
-      }
+      if (peer !== client) return;
+      pendingStream = stream;
+      if (!videoEl || !authenticated) return;
       videoEl.srcObject = stream;
       void videoEl.play().catch(() => {});
     },
     onControl: (msg: HostControlMessage) => {
+      if (peer !== client) return;
       if (msg.type === "auth-result") {
         if (msg.ok) {
+          clearTimeout(timeout);
           authenticated = true;
+          drafts.delete("in-password");
           if (msg.resumeToken) localStorage.setItem(resumeKey, msg.resumeToken);
           if (msg.screens) screens = msg.screens;
           if (msg.activeScreenId) activeScreenId = msg.activeScreenId;
@@ -506,14 +569,14 @@ function startSession(opts: {
           if (!connected) {
             connected = true;
             videoEl = mountSessionStage();
+            if (pendingStream) {
+              videoEl.srcObject = pendingStream;
+              void videoEl.play().catch(() => {});
+            }
           }
         } else {
-          authenticated = false;
-          connected = false;
-          statusIsError = true;
-          statusMessage = msg.error ?? "Kimlik doğrulama başarısız";
-          peer?.disconnect();
-          renderConnectScreen();
+          localStorage.removeItem(resumeKey);
+          fail(msg.error ?? "Erişim şifresi hatalı.");
         }
       } else if (msg.type === "stream-config-ack") {
         streamConfig = msg.config;
@@ -523,25 +586,28 @@ function startSession(opts: {
       } else if (msg.type === "screens") {
         screens = msg.screens;
         activeScreenId = msg.activeScreenId;
+        const sheet = document.getElementById("web-sheet");
+        if (sheet && sheetVisible) renderSheetContent(sheet);
       } else if (msg.type === "blackout-state") {
         blackoutState = msg.state;
+        const checkbox = document.querySelector<HTMLInputElement>("#sh-blackout");
+        if (checkbox) checkbox.checked = msg.state.active;
       }
     },
     onDisconnect: (reason) => {
-      connected = false;
-      authenticated = false;
-      statusMessage = reason ?? "Bağlantı sonlandı";
-      statusIsError = false;
-      renderConnectScreen();
+      if (peer === client) fail(reason || "Bağlantı sonlandı");
     },
   });
 
-  void peer.connect({
+  peer = client;
+  void client.connect({
     baseUrl: opts.baseUrl,
     deviceId: opts.deviceId,
     password: opts.password,
     resumeToken: savedToken,
     lanDirect: opts.lanDirect,
+  }).catch(() => {
+    if (peer === client) fail("Bağlantı adresini kontrol edin.");
   });
 }
 

@@ -83,6 +83,7 @@ const RENDERER_DIR = join(__dirname, "../renderer");
 let captureWindow: BrowserWindow | null = null;
 let dashboardWindow: BrowserWindow | null = null;
 let tray: AppTray | null = null;
+let lanError = "";
 let lanServer: LanServer | null = null;
 let lanDiscovery: LanDiscovery | null = null;
 let wanClient: WanSignalingClient | null = null;
@@ -132,7 +133,8 @@ function buildSnapshot() {
   const lanAddresses = getLocalLanAddresses();
   const lanPort = lanServer?.port || cfg.lan.port;
   const primaryIp = lanAddresses[0] ?? "127.0.0.1";
-  const lanUrl = cfg.lan.enabled ? `http://${primaryIp}:${lanPort}` : "";
+  const lanRunning = Boolean(lanServer?.port);
+  const lanUrl = lanRunning ? `http://${primaryIp}:${lanPort}` : "";
   const wanBase = cfg.wan.signalUrl.trim().replace(/\/+$/, "");
   const wanUrl =
     cfg.wan.enabled && wanBase
@@ -144,6 +146,8 @@ function buildSnapshot() {
     hostName: cfg.hostName,
     initialPasswordHint: cfg.initialPasswordHint,
     lanEnabled: cfg.lan.enabled,
+    lanRunning,
+    lanError,
     lanPort,
     lanAddresses,
     lanUrl,
@@ -282,6 +286,7 @@ async function restartNetworking(): Promise<void> {
     lanDiscovery = null;
   }
 
+  lanError = "";
   if (cfg.lan.enabled) {
     lanServer = new LanServer(
       resolveWebDistDir(),
@@ -313,11 +318,12 @@ async function restartNetworking(): Promise<void> {
     try {
       await lanServer.start(cfg.lan.port);
     } catch (err) {
+      lanError = err instanceof Error ? err.message : String(err);
       console.error("[remotecontrol] LAN server start failed:", err);
     }
   }
 
-  if (cfg.lan.enabled && cfg.lan.discoveryEnabled) {
+  if (lanServer?.port && cfg.lan.discoveryEnabled) {
     lanDiscovery = new LanDiscovery(
       () => {
         const screens = listScreens();
@@ -426,7 +432,7 @@ function registerIpc(): void {
         c.lan.discoveryEnabled = opts.discoveryEnabled;
       });
       await restartNetworking();
-      return { ok: true };
+      return lanError ? { ok: false, error: lanError } : { ok: true };
     },
   );
 

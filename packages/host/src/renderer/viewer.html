@@ -10,24 +10,24 @@
     <div id="viewer-root" class="viewer-shell">
       <header id="topbar" class="topbar">
         <div class="tb-group">
-          <span class="tb-brand">RC</span>
+          <span class="tb-brand" data-icon="devices"></span>
           <span id="host-title" class="tb-title">Bağlanıyor...</span>
           <span id="transport-badge" class="pill muted">Hazır</span>
-          <span id="gamepad-badge" class="pill hidden">🎮 Kol Bağlı</span>
+          <span id="gamepad-badge" class="pill hidden">Kol bağlı</span>
         </div>
         <div class="tb-group">
-          <button id="btn-pointer-lock" class="tb-btn" title="Oyun Faresi / Pointer Lock (Ctrl+Alt+G)">🎯 Oyun Faresi</button>
-          <button id="btn-hud" class="tb-btn" title="Telemetri HUD (Ctrl+Alt+S)">📊 HUD</button>
-          <button id="btn-stream-panel" class="tb-btn">⚙️ Yayın</button>
-          <button id="btn-keys" class="tb-btn">⌨️ Kısayollar</button>
-          <button id="btn-blackout" class="tb-btn">🕶️ Karartma</button>
-          <button id="btn-fullscreen" class="tb-btn" title="Tam Ekran (F11)">⛶</button>
-          <button id="btn-disconnect" class="tb-btn danger">Kes</button>
+          <button id="btn-pointer-lock" class="tb-btn" title="Oyun Faresi / Pointer Lock (Ctrl+Alt+G)" aria-label="Oyun faresi" data-icon="mouse"><span>Oyun faresi</span></button>
+          <button id="btn-hud" class="tb-btn" title="Telemetri HUD (Ctrl+Alt+S)" aria-label="Performans" data-icon="chart"><span>Performans</span></button>
+          <button id="btn-stream-panel" class="tb-btn" aria-label="Yayın" data-icon="stream"><span>Yayın</span></button>
+          <button id="btn-keys" class="tb-btn" aria-label="Kısayollar" data-icon="keys"><span>Kısayollar</span></button>
+          <button id="btn-blackout" class="tb-btn" aria-label="Gizlilik" data-icon="lock"><span>Gizlilik</span></button>
+          <button id="btn-fullscreen" class="tb-btn" title="Tam Ekran (F11)" aria-label="Tam ekran" data-icon="full"><span>Tam ekran</span></button>
+          <button id="btn-disconnect" class="tb-btn danger" aria-label="Çıkış" data-icon="exit"><span>Çıkış</span></button>
         </div>
       </header>
 
       <main class="stage">
-        <video id="remote-video" autoplay playsinline></video>
+        <video id="remote-video" tabindex="-1" autoplay playsinline></video>
 
         <div id="hud" class="hud hidden"></div>
 
@@ -44,12 +44,13 @@
 
         <div id="auth-overlay" class="overlay">
           <div class="auth-card">
-            <h2 id="auth-heading">Uzak Bilgisayara Bağlan</h2>
+            <h2 id="auth-heading">Bilgisayara bağlan</h2>
             <p id="auth-status" class="muted">Bağlantı kuruluyor...</p>
             <form id="auth-form" class="hidden">
               <input id="auth-password" type="password" placeholder="Erişim şifresi" autocomplete="current-password" />
               <button type="submit" class="primary-btn">Bağlan</button>
             </form>
+            <button class="primary-btn hidden" id="retry">Yeniden bağlan</button>
           </div>
         </div>
       </main>

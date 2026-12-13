@@ -18,6 +18,8 @@ export interface DashboardSnapshot {
   hostName: string;
   initialPasswordHint?: string;
   lanEnabled: boolean;
+  lanRunning: boolean;
+  lanError: string;
   lanPort: number;
   lanAddresses: string[];
   lanUrl: string;

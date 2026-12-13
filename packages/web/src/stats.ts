@@ -28,7 +28,7 @@ export class StreamStatsTracker {
   ) {
     this.hookVideoFrames();
   }
-
+  private frame?: number;
   private hookVideoFrames(): void {
     if ("requestVideoFrameCallback" in HTMLVideoElement.prototype) {
       const tick = () => {
@@ -39,17 +39,9 @@ export class StreamStatsTracker {
           this.renderedFrames = 0;
           this.lastFpsAt = now;
         }
-        (
-          this.video as HTMLVideoElement & {
-            requestVideoFrameCallback: (cb: () => void) => void;
-          }
-        ).requestVideoFrameCallback(tick);
+        this.frame = this.video.requestVideoFrameCallback(tick);
       };
-      (
-        this.video as HTMLVideoElement & {
-          requestVideoFrameCallback: (cb: () => void) => void;
-        }
-      ).requestVideoFrameCallback(tick);
+      this.frame = this.video.requestVideoFrameCallback(tick);
     }
   }
 
@@ -59,6 +51,7 @@ export class StreamStatsTracker {
   }
 
   stop(): void {
+    if (this.frame !== undefined) this.video.cancelVideoFrameCallback(this.frame);
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -78,7 +71,7 @@ export class StreamStatsTracker {
       let packetLossPct = 0;
       let droppedFrames = 0;
       let codec = "H264";
-      let transportLabel = meta.lanDirect ? "LAN Direct" : "WAN P2P";
+      let transportLabel = meta.lanDirect ? "Yerel ağ" : "İnternet";
 
       const codecs = new Map<string, string>();
       const candidates = new Map<string, { candidateType?: string; address?: string }>();
@@ -116,7 +109,7 @@ export class StreamStatsTracker {
           if (!meta.lanDirect) {
             if (remote?.candidateType === "relay") transportLabel = "Relay (TURN)";
             else if (remote?.candidateType === "host") transportLabel = "LAN P2P";
-            else transportLabel = "WAN P2P";
+            else transportLabel = "İnternet";
           }
         }
       });

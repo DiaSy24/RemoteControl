@@ -1,21 +1,25 @@
 import { BrowserWindow, screen } from "electron";
+import { escapeHtml, icon } from "../../../../shared/src/ui.js";
 import { excludeFromCapture } from "../win32.js";
 
 function overlayHtml(message: string, pinDots: number): string {
   const dots = "•".repeat(pinDots);
   const body = message || pinDots > 0
     ? `<div class="card">
-        <div class="title">RemoteControl Gizlilik Kilidi</div>
-        <div class="dots">${dots || "PIN girin"}</div>
-        <div class="msg">${message}</div>
+        ${icon("lock")}
+        <div class="title">Ekran kilitli</div>
+        <div class="dots">${dots || "—"}</div>
+        <div class="msg">${escapeHtml(message)}</div>
       </div>`
     : "";
   return `<!doctype html><html><head><meta charset="utf-8"><style>
-    html,body{margin:0;width:100%;height:100%;background:#000;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
-    .card{background:#0b1220;border:1px solid #1e293b;border-radius:14px;padding:24px 32px;text-align:center;min-width:280px}
-    .title{font-size:14px;color:#38bdf8;letter-spacing:.08em;text-transform:uppercase;margin-bottom:12px}
-    .dots{font-size:28px;letter-spacing:8px;min-height:36px;color:#f8fafc}
-    .msg{font-size:13px;color:#94a3b8;margin-top:8px}
+    html,body{margin:0;width:100%;height:100%;background:#000;color:#e2e8f0;font-family:"Segoe UI",system-ui,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none;overflow:hidden}
+    .card{background:#202329;border:1px solid #363b44;border-radius:14px;padding:24px 32px;text-align:center;min-width:280px}
+    .icon{width:30px;color:#90b7ff}
+    .title{font-size:21px;font-weight:600;margin:12px}
+
+    .dots{font-size:20px;letter-spacing:2px;background:#14171c;border:1px solid #464d59;border-radius:9px;padding:10px}
+    .msg{font-size:14px;color:${/hatalı|yanlış/i.test(message) ? "#ff999f" : "#b5becc"};margin-top:12px}
   </style></head><body>${body}</body></html>`;
 }
 

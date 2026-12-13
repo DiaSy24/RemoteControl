@@ -1,3 +1,4 @@
+import { icon } from "../../../../shared/src/ui.js";
 import { renderSVG } from "uqr";
 import {
   DEFAULT_STREAM_CONFIG,
@@ -37,6 +38,8 @@ function createMockSnapshot(): DashboardSnapshot {
     hostName: "GAMING-RIG-PC",
     initialPasswordHint: "K8M2PQ",
     lanEnabled: true,
+    lanRunning: true,
+    lanError: "",
     lanPort: 48210,
     lanAddresses: ["192.168.1.42"],
     lanUrl: "http://192.168.1.42:48210",
@@ -97,103 +100,60 @@ function escapeHtml(s: string): string {
 }
 
 function renderQrSvg(text: string): string {
-  if (!text) return `<div class="muted" style="text-align:center;color:#334155">URL yok</div>`;
+  if (!text) return `<div class="muted" style="text-align:center;color:var(--muted)">URL yok</div>`;
   return renderSVG(text, { ecc: "M", border: 1 });
 }
 
-function renderOverview(s: DashboardSnapshot): string {
-  const activeUrl = qrMode === "lan" ? s.lanUrl : s.wanUrl;
-  const qrSvg = renderQrSvg(activeUrl);
-  const modeLabel =
-    s.stream.contentMode === "gaming"
-      ? "Oyun / Akıcı"
-      : s.stream.contentMode === "desktop"
-        ? "Masaüstü / Keskin"
-        : "Dengeli";
+let revealPassword = false;
 
+function renderOverview(s: DashboardSnapshot): string {
+  const url = qrMode === "lan" ? s.lanUrl : s.wanUrl;
+  const pass = s.initialPasswordHint;
   return `
     <div class="header-bar">
-      <div>
-        <h1 class="page-title">Kontrol Merkezi</h1>
-        <p class="page-sub">Aynı ağda sıfır bulut, &lt;1ms LAN sinyalizasyonu ve 60–120 FPS akış</p>
-      </div>
-      <div class="row">
-        <span class="badge ${s.lanEnabled ? "green" : ""}">
-          <span class="dot ${s.lanEnabled ? "green" : "muted"}"></span>
-          LAN ${s.lanEnabled ? `:${s.lanPort}` : "Kapalı"}
-        </span>
-        <span class="badge ${s.capabilities.elevated ? "cyan" : "amber"}">
-          ${s.capabilities.elevated ? "Yönetici Yetkili (DXGI)" : "Standart Yetki"}
-        </span>
-      </div>
+      <h1>${escapeHtml(s.hostName)}</h1>
+      <span class="badge">${s.screens.length} ekran · ${s.stream.fps} FPS</span>
     </div>
-
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Hızlı Bağlantı (QR / LAN)</h2>
-          <div class="seg">
-            <button data-qr-mode="lan" class="${qrMode === "lan" ? "active" : ""}">LAN Doğrudan</button>
-            <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet</button>
-          </div>
+    ${s.lanError ? `<div class="error">Yerel ağ başlatılamadı. ${escapeHtml(s.lanError)}</div>` : ""}
+    <section class="card access">
+      <div class="credentials">
+        <h2>Bu bilgisayara bağlan</h2>
+        <div class="field"><label>Cihaz kodu</label>
+          <div class="between"><strong class="secret">${escapeHtml(s.deviceId)}</strong>
+            <button id="btn-copy-code" title="Kodu kopyala">${icon("copy")}</button></div>
         </div>
-        <div class="qr-wrap">
-          <div class="qr-box">${qrSvg}</div>
-          <div style="flex:1;display:flex;flex-direction:column;gap:10px">
-            <div>
-              <div class="muted">${qrMode === "lan" ? "Yerel Ağ Adresi (Aynı Wi-Fi)" : "İnternet Bağlantı Adresi"}</div>
-              <div class="mono" style="font-size:13px;margin-top:4px;word-break:break-all;color:#7dd3fc">
-                ${escapeHtml(activeUrl || (qrMode === "wan" ? "Yayın ayarlarından Cloudflare Worker URL girin" : "LAN kapalı"))}
-              </div>
-            </div>
-            <div class="row">
-              <button class="btn sm" id="btn-copy-url">Adresi Kopyala</button>
-              <button class="btn sm" id="btn-copy-code">Kodu Kopyala</button>
-            </div>
-            <div class="muted">
-              Telefonunuzdan QR kodu tarayın; şifre girdikten sonra doğrudan ${s.stream.fps} FPS bağlantı başlar.
-            </div>
-          </div>
+        <div class="field"><label>Erişim şifresi</label>
+          ${pass ? `<div class="row"><strong class="secret">${revealPassword ? escapeHtml(pass) : "••••••"}</strong>
+            <button id="reveal" title="${revealPassword ? "Şifreyi gizle" : "Şifreyi göster"}">${icon("eye")}</button>
+            <button id="btn-copy-pass" title="Şifreyi kopyala">${icon("copy")}</button></div>`
+            : "Özel şifre kullanılıyor"}
         </div>
+        <button data-nav="system">Şifreyi değiştir</button>
       </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Cihaz Kimliği & Erişim Şifresi</h2>
-          <span class="badge cyan">${escapeHtml(s.hostName)}</span>
+      <div class="qr-wrap">
+        <div class="seg">
+          <button data-qr-mode="lan" class="${qrMode === "lan" ? "active" : ""}">Yerel ağ</button>
+          <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet</button>
         </div>
-        <div class="code-box">
-          <span>${escapeHtml(s.deviceId)}</span>
-          <span class="badge">${s.screens.length} Ekran</span>
-        </div>
-        ${
-          s.initialPasswordHint
-            ? `<div class="between" style="background:rgba(56,189,248,.08);border:1px solid rgba(56,189,248,.25);padding:9px 12px;border-radius:9px">
-                 <span class="muted">Başlangıç Şifresi: <strong class="mono" style="color:#e0f2fe;font-size:14px">${escapeHtml(s.initialPasswordHint)}</strong></span>
-                 <button class="btn sm" id="btn-copy-pass">Kopyala</button>
-               </div>`
-            : `<div class="muted">Özel erişim şifresi tanımlı (scrypt ile şifrelenmiş).</div>`
-        }
-        <div class="row">
-          <input type="password" id="input-new-pass" placeholder="Yeni erişim şifresi (min 4 karakter)" style="flex:1" />
-          <button class="btn primary" id="btn-save-pass">Şifreyi Güncelle</button>
-        </div>
+        ${url ? `<div class="qr-box">${renderQrSvg(url)}</div>
+          <button class="address" title="Adresi kopyala" id="btn-copy-url">${escapeHtml(url)} ${icon("copy")}</button>`
+          : `<button data-nav="system">Ağ ayarlarını aç</button>`}
       </div>
-    </div>
+    </section>
 
-    <div class="grid-2">
+    <div>
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">Aktif Bağlantılar (${s.connectedClients.length})</h2>
+          <h2 class="card-title">Bağlı cihazlar (${s.connectedClients.length})</h2>
           ${
-            s.connectedClients.length > 0
-              ? `<button class="btn danger sm" id="btn-disconnect-all">Tümünü Kes</button>`
+            s.connectedClients.length > 1
+              ? `<button class="btn danger sm" id="btn-disconnect-all">Tümünü kes</button>`
               : ""
           }
         </div>
         ${
           s.connectedClients.length === 0
-            ? `<div class="muted">Şu an bağlı istemci yok. Telefon veya başka bir PC'den bağlandığınızda burada görünür.</div>`
+            ? `<div class="muted">Henüz bağlı cihaz yok. Telefonunuzla bağlanmak için QR kodunu tarayın.</div>`
             : `<div class="list">
                 ${s.connectedClients
                   .map(
@@ -201,7 +161,7 @@ function renderOverview(s: DashboardSnapshot): string {
                   <div class="list-item">
                     <div>
                       <div style="font-weight:600">${escapeHtml(c.label)}</div>
-                      <div class="muted">${c.lanDirect ? "LAN Doğrudan P2P" : "İnternet P2P"}</div>
+                      <div class="muted">${c.lanDirect ? "Yerel ağ" : "İnternet"}</div>
                     </div>
                     <button class="btn danger sm" data-disconnect="${escapeHtml(c.peerId)}">Kes</button>
                   </div>`,
@@ -211,26 +171,7 @@ function renderOverview(s: DashboardSnapshot): string {
         }
       </div>
 
-      <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Aktif Yayın Profili</h2>
-          <button class="btn sm" data-nav="stream">Detaylı Ayarlar →</button>
-        </div>
-        <div class="list">
-          <div class="list-item">
-            <span class="muted">Hedef Kare Hızı & Mod</span>
-            <strong>${s.stream.fps} FPS • ${modeLabel}</strong>
-          </div>
-          <div class="list-item">
-            <span class="muted">Bit Hızı & Kodek</span>
-            <strong>${s.stream.preset === "auto" ? "Otomatik (LAN 30–40 Mbps)" : s.stream.preset === "custom" ? `${s.stream.maxBitrateMbps} Mbps` : s.stream.preset.toUpperCase()} • ${s.stream.codec.toUpperCase()}</strong>
-          </div>
-          <div class="list-item">
-            <span class="muted">Kontrolcü Motoru</span>
-            <strong>${s.capabilities.gamepadBackend === "vigem" ? "ViGEmBus (Sanal Xbox 360)" : "Klavye + Göreceli Fare Köprüsü"}</strong>
-          </div>
-        </div>
-      </div>
+
     </div>
   `;
 }
@@ -239,19 +180,19 @@ function renderRemote(s: DashboardSnapshot): string {
   return `
     <div class="header-bar">
       <div>
-        <h1 class="page-title">Uzak Bilgisayarlar (PC → PC)</h1>
-        <p class="page-sub">Yerel ağdaki RemoteControl bilgisayarları otomatik bulunur; tek tıkla 60–120 FPS bağlanın</p>
+        <h1>Bilgisayarlar</h1>
+
       </div>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <h2 class="card-title">Yerel Ağda Otomatik Bulunanlar (${s.discoveredHosts.length})</h2>
-        <span class="badge green"><span class="dot green"></span>UDP Keşif Aktif</span>
+        <h2 class="card-title">Yerel ağda (${s.discoveredHosts.length})</h2>
+
       </div>
       ${
         s.discoveredHosts.length === 0
-          ? `<div class="muted">Aynı ağda başka bir RemoteControl Host açık olduğunda otomatik listelenir.</div>`
+          ? `<div class="muted">Aynı ağda RemoteControl çalıştıran bilgisayar bulunamadı.</div>`
           : `<div class="list">
               ${s.discoveredHosts
                 .map(
@@ -278,14 +219,14 @@ function renderRemote(s: DashboardSnapshot): string {
 
     <div class="grid-2">
       <div class="card">
-        <h2 class="card-title">Manuel Bağlan (LAN IP veya Cihaz Kodu)</h2>
+        <h2 class="card-title">Adresle bağlan</h2>
         <div class="field">
           <label>Bilgisayar Adı</label>
           <input type="text" id="manual-name" placeholder="Örn. Masaüstü PC" />
         </div>
         <div class="row">
           <div class="field" style="flex:2">
-            <label>LAN IP Adresi (Doğrudan P2P için)</label>
+            <label>Yerel IP adresi</label>
             <input type="text" id="manual-ip" placeholder="192.168.1.42" />
           </div>
           <div class="field" style="flex:1">
@@ -299,18 +240,18 @@ function renderRemote(s: DashboardSnapshot): string {
             <input type="text" id="manual-code" placeholder="RC7X-94KP" />
           </div>
           <div class="field" style="flex:1">
-            <label>MAC Adresi (Opsiyonel WoL)</label>
+            <label>MAC adresi (isteğe bağlı)</label>
             <input type="text" id="manual-mac" placeholder="AA:BB:CC:DD:EE:FF" />
           </div>
         </div>
         <div class="row">
-          <button class="btn primary" id="btn-manual-connect">İzleyiciyi Aç ve Bağlan</button>
+          <button class="btn primary" id="btn-manual-connect">Bağlan</button>
           <button class="btn" id="btn-manual-save">Kaydet</button>
         </div>
       </div>
 
       <div class="card">
-        <h2 class="card-title">Kayıtlı Bilgisayarlar (${s.savedDevices.length})</h2>
+        <h2 class="card-title">Kayıtlı bilgisayarlar (${s.savedDevices.length})</h2>
         ${
           s.savedDevices.length === 0
             ? `<div class="muted">Henüz kayıtlı bilgisayar yok.</div>`
@@ -343,14 +284,19 @@ function renderStream(s: DashboardSnapshot): string {
   return `
     <div class="header-bar">
       <div>
-        <h1 class="page-title">Yayın & Oyun Performansı</h1>
-        <p class="page-sub">Değişiklikler aktif bağlantılara anında uygulanır (yeniden bağlanmaya gerek yok)</p>
+        <h1>Yayın</h1>
+
       </div>
     </div>
 
-    <div class="grid-2">
-      <div class="card">
-        <h2 class="card-title">Kare Hızı & İçerik Modu</h2>
+    <div class="card">
+      <h2>Yayın profili</h2>
+      <div class="seg profiles">
+        <button data-mode="gaming" class="${st.contentMode === "gaming" ? "active" : ""}">${icon("pad")} Oyun</button>
+        <button data-mode="balanced" class="${st.contentMode === "balanced" ? "active" : ""}">${icon("stream")} Dengeli</button>
+        <button data-mode="desktop" class="${st.contentMode === "desktop" ? "active" : ""}">${icon("screen")} Masaüstü</button>
+      </div>
+      <p class="muted">${st.contentMode === "gaming" ? "Hareketli sahnelerde kare hızını korur." : st.contentMode === "desktop" ? "Yazı ve ince çizgilerin netliğini korur." : "Akıcılık ile görüntü netliğini dengeler."}</p>
         <div class="field">
           <label>Hedef Kare Hızı (FPS)</label>
           <div class="seg">
@@ -358,15 +304,6 @@ function renderStream(s: DashboardSnapshot): string {
               (f) => `<button data-fps="${f}" class="${st.fps === f ? "active" : ""}">${f} FPS</button>`,
             ).join("")}
           </div>
-        </div>
-        <div class="field">
-          <label>Kodlayıcı Önceliği</label>
-          <div class="seg">
-            <button data-mode="gaming" class="${st.contentMode === "gaming" ? "active" : ""}">Oyun / Akıcı</button>
-            <button data-mode="balanced" class="${st.contentMode === "balanced" ? "active" : ""}">Dengeli</button>
-            <button data-mode="desktop" class="${st.contentMode === "desktop" ? "active" : ""}">Masaüstü / Keskin</button>
-          </div>
-          <span class="muted">Oyun modu motion + maintain-framerate ile hareketli sahnelerde FPS'yi korur.</span>
         </div>
         <div class="field">
           <label>Yayınlanacak Ekran</label>
@@ -381,8 +318,8 @@ function renderStream(s: DashboardSnapshot): string {
         </div>
       </div>
 
-      <div class="card">
-        <h2 class="card-title">Bit Hızı, Kodek & Ölçekleme</h2>
+    <details class="card"><summary>Gelişmiş görüntü ayarları</summary>
+      <div class="fields">
         <div class="field">
           <label>Kalite Profili</label>
           <div class="seg">
@@ -433,55 +370,33 @@ function renderStream(s: DashboardSnapshot): string {
           </div>
         </div>
       </div>
-    </div>
-
-    <div class="grid-2">
+    </details>
       <div class="card">
-        <h2 class="card-title">Sistem Sesi & Düşük Gecikme</h2>
+        <h2 class="card-title">Ses ve gecikme</h2>
         <div class="switch-row">
           <div>
             <div>Sistem Sesini Aktar (Opus Stereo)</div>
-            <div class="muted">Oyun ve masaüstü sesini 10ms düşük gecikmeli Opus ile aktarır</div>
+            <div class="muted">Bilgisayarın sesini bağlı cihaza iletir.</div>
           </div>
           <input type="checkbox" id="chk-audio" ${st.audio ? "checked" : ""} />
         </div>
         <div class="switch-row">
           <div>
             <div>Yayın Sırasında Bilgisayarın Kendi Sesini Kapat</div>
-            <div class="muted">Ses yalnızca uzak cihaza gider (loopback-with-mute)</div>
+            <div class="muted">Ses yalnızca uzak cihazda çalar</div>
           </div>
           <input type="checkbox" id="chk-mute-local" ${st.muteLocalAudio ? "checked" : ""} />
         </div>
         <div class="switch-row">
           <div>
-            <div>Sıfır Tampon Oynatma (playoutDelayHint = 0)</div>
-            <div class="muted">Aynı ağda oyun için minimum jitter buffer gecikmesi</div>
+            <div>Düşük gecikme</div>
+            <div class="muted">Görüntü arabelleğini küçültür.</div>
           </div>
           <input type="checkbox" id="chk-low-latency" ${st.lowLatencyPlayout ? "checked" : ""} />
         </div>
       </div>
 
-      <div class="card">
-        <h2 class="card-title">Hibrit Ağ (LAN & Opsiyonel İnternet)</h2>
-        <div class="row">
-          <div class="field" style="flex:1">
-            <label>LAN Sunucu Portu (TCP)</label>
-            <input type="number" id="input-lan-port" value="${s.lanPort}" />
-          </div>
-          <button class="btn" id="btn-save-lan" style="margin-top:18px">LAN Kaydet</button>
-          <button class="btn" id="btn-firewall" style="margin-top:18px">Güvenlik Duvarı İzni</button>
-        </div>
-        <div class="field">
-          <label>Cloudflare Worker URL (Dış Ağ İçin Opsiyonel)</label>
-          <input type="text" id="input-wan-url" value="${escapeHtml(s.wanSignalUrl)}" placeholder="https://remotecontrol-signal.kullanici.workers.dev" />
-        </div>
-        <div class="row">
-          <input type="password" id="input-wan-token" value="${escapeHtml(s.wanAccessToken)}" placeholder="Access Token (opsiyonel)" style="flex:1" />
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} /> Aktif</label>
-          <button class="btn primary sm" id="btn-save-wan">Kaydet</button>
-        </div>
-      </div>
-    </div>
+
   `;
 }
 
@@ -519,7 +434,7 @@ function renderUpdateCard(s: DashboardSnapshot): string {
   return `
     <div class="card">
       <div class="card-head">
-        <h2 class="card-title">Uygulama Güncelleme (GitHub)</h2>
+        <h2 class="card-title">Güncellemeler</h2>
         <div class="row">
           <span class="badge mono">v${escapeHtml(s.appVersion)}</span>
           <span class="badge ${badgeClass}">${escapeHtml(badgeLabel)}</span>
@@ -535,7 +450,7 @@ function renderUpdateCard(s: DashboardSnapshot): string {
       }
       ${
         u.status === "downloaded"
-          ? `<div style="background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);padding:10px 12px;border-radius:9px;white-space:pre-wrap;font-size:12.5px;color:#cbd5e1">${escapeHtml(u.notes || "Yeni sürüm kurulum için hazır.")}</div>`
+          ? `<div style="background:rgba(34,197,94,.08);border:1px solid rgba(34,197,94,.25);padding:10px 12px;border-radius:9px;white-space:pre-wrap;font-size:12.5px;color:var(--ink)">${escapeHtml(u.notes || "Yeni sürüm kurulum için hazır.")}</div>`
           : ""
       }
       <div class="switch-row">
@@ -559,21 +474,43 @@ function renderUpdateCard(s: DashboardSnapshot): string {
 
 function renderSystem(s: DashboardSnapshot): string {
   return `
-    <div class="header-bar">
-      <div>
-        <h1 class="page-title">Gizlilik & Sistem</h1>
-        <p class="page-sub">Gizlilik karartması (Blackout), pano senkronizasyonu, WoL, Windows entegrasyonu ve GitHub güncellemeleri</p>
-      </div>
+    <h1>Ayarlar</h1>
+    <div class="card">
+      <h2>Güvenlik</h2>
+      <label for="input-new-pass">Erişim şifresi</label>
+        <div class="row">
+          <input type="password" id="input-new-pass" placeholder="Yeni şifre (en az 4 karakter)" style="flex:1" />
+          <button class="btn primary" id="btn-save-pass">Şifreyi Güncelle</button>
+        </div>
     </div>
-
-    <div class="grid-2">
+      <div class="card">
+        <h2 class="card-title">Ağ</h2>
+        ${s.lanError ? `<p class="error">${escapeHtml(s.lanError)}</p>` : ""}
+        <div class="row">
+          <div class="field" style="flex:1">
+            <label>Yerel ağ portu</label>
+            <input type="number" id="input-lan-port" value="${s.lanPort}" />
+          </div>
+          <button class="btn" id="btn-save-lan" style="margin-top:18px">Portu kaydet</button>
+          <button class="btn" id="btn-firewall" style="margin-top:18px">Güvenlik Duvarı İzni</button>
+        </div>
+        <div class="field">
+          <label>İnternet sunucusu adresi</label>
+          <input type="text" id="input-wan-url" value="${escapeHtml(s.wanSignalUrl)}" placeholder="https://remotecontrol-signal.kullanici.workers.dev" />
+        </div>
+        <div class="row">
+          <input type="password" id="input-wan-token" value="${escapeHtml(s.wanAccessToken)}" placeholder="Erişim anahtarı (isteğe bağlı)" style="flex:1" />
+          <label class="row" style="font-size:12.5px"><input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} /> Aktif</label>
+          <button class="btn primary sm" id="btn-save-wan">Kaydet</button>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">Gizlilik Karartması (Blackout)</h2>
+          <h2 class="card-title">Gizlilik ekranı</h2>
           <span class="badge ${s.blackout.active ? "amber" : ""}">${s.blackout.active ? "Aktif" : "Kapalı"}</span>
         </div>
         <p class="muted" style="margin:0">
-          Uzak oturum sırasında bilgisayarın fiziksel monitörlerini kapatır/karartır ve yerel klavye-fareyi kilitler; siz uzaktan kontrol etmeye devam edersiniz.
+          Bu bilgisayarın ekranlarını karartır, klavye ve fareyi kilitler. Uzaktan kontrol devam eder.
         </p>
         <div class="row">
           <input type="password" id="input-blackout-pin" placeholder="Kilit açma PIN'i (en az 4 rakam)" style="flex:1" />
@@ -588,11 +525,11 @@ function renderSystem(s: DashboardSnapshot): string {
       </div>
 
       <div class="card">
-        <h2 class="card-title">Windows & Kontrol Ayarları</h2>
+        <h2 class="card-title">Windows ve başlangıç</h2>
         <div class="switch-row">
           <div>
             <div>İki Yönlü Pano Senkronizasyonu</div>
-            <div class="muted">Kopyalanan metinler host ve istemci arasında otomatik paylaşılır</div>
+            <div class="muted">Metinleri bağlı cihazlar arasında paylaşır.</div>
           </div>
           <input type="checkbox" id="chk-clipboard" ${s.clipboardSync ? "checked" : ""} />
         </div>
@@ -622,7 +559,7 @@ function renderSystem(s: DashboardSnapshot): string {
           <span class="badge">Acil Tuş Bırak: Ctrl+Alt+Shift+Backspace</span>
         </div>
       </div>
-    </div>
+
 
     ${renderUpdateCard(s)}
   `;
@@ -640,46 +577,50 @@ function render(): void {
           ? renderStream(s)
           : renderSystem(s);
 
+  const old = appRoot.querySelector("main");
+  const scroll = old?.scrollTop ?? 0;
+  const focused = document.activeElement;
+  const fields = old?.querySelectorAll<HTMLInputElement>("input:not([type=range],[type=checkbox]), #chk-wan-enabled");
+  const selection = focused instanceof HTMLInputElement && focused.selectionStart !== null
+    ? [focused.selectionStart, focused.selectionEnd!] as const : null;
+  const expanded = old?.querySelector("details[open]");
   appRoot.innerHTML = `
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-mark">RC</div>
+        <div class="brand-mark">${icon("devices")}</div>
         <div>
           <div class="brand-title">RemoteControl</div>
-          <div class="brand-sub">Ultra Düşük Gecikme</div>
+
         </div>
       </div>
       <nav class="nav">
         <button class="nav-btn ${currentTab === "overview" ? "active" : ""}" data-nav="overview">
-          <span>Genel Bakış</span>
+          ${icon("screen")} Ana ekran
           ${s.connectedClients.length > 0 ? `<span class="badge green">${s.connectedClients.length}</span>` : ""}
         </button>
         <button class="nav-btn ${currentTab === "remote" ? "active" : ""}" data-nav="remote">
-          <span>Uzak Bilgisayarlar</span>
+          ${icon("devices")} Bilgisayarlar
           ${s.discoveredHosts.length > 0 ? `<span class="badge cyan">${s.discoveredHosts.length}</span>` : ""}
         </button>
         <button class="nav-btn ${currentTab === "stream" ? "active" : ""}" data-nav="stream">
-          <span>Yayın & Oyun</span>
-          <span class="badge">${s.stream.fps}</span>
+          ${icon("stream")} Yayın
+
         </button>
         <button class="nav-btn ${currentTab === "system" ? "active" : ""}" data-nav="system">
-          <span>Gizlilik & Sistem</span>
+          ${icon("settings")} Ayarlar
           ${s.updateState.status === "downloaded" ? `<span class="badge green">Yeni</span>` : ""}
         </button>
       </nav>
       <div class="sidebar-footer">
         <div class="status-row">
-          <span><span class="dot ${s.lanEnabled ? "green" : "muted"}"></span>LAN Sunucu</span>
-          <span class="mono">${s.lanEnabled ? `:${s.lanPort}` : "Kapalı"}</span>
+          <span><span class="dot ${s.lanRunning ? "green" : ""}"></span>Yerel ağ</span>
+          <span>${s.lanRunning ? "Hazır" : s.lanError ? "Hata" : "Kapalı"}</span>
         </div>
         <div class="status-row">
           <span><span class="dot ${s.wanStatus === "online" ? "green" : s.wanEnabled ? "amber" : "muted"}"></span>İnternet</span>
-          <span>${s.wanEnabled ? s.wanStatus : "Kapalı"}</span>
+          <span>${s.wanStatus === "online" ? "Hazır" : s.wanEnabled ? "Bekliyor" : "Kapalı"}</span>
         </div>
-        <div class="status-row">
-          <span>Gamepad</span>
-          <span class="muted">${s.capabilities.gamepadBackend === "vigem" ? "ViGEm X360" : "KB+Fare"}</span>
-        </div>
+
         <div class="status-row">
           <span>Sürüm</span>
           <span class="mono muted">v${escapeHtml(s.appVersion)}</span>
@@ -690,14 +631,32 @@ function render(): void {
     ${toastText ? `<div class="toast">${escapeHtml(toastText)}</div>` : ""}
   `;
 
+  if (expanded) appRoot.querySelector("details")?.setAttribute("open", "");
+  fields?.forEach(field => {
+    const next = document.getElementById(field.id);
+    if (next && (field === focused || field.value !== field.defaultValue || field.checked !== field.defaultChecked)) {
+      next.replaceWith(field);
+      if (field === focused) {
+        field.focus({ preventScroll: true });
+        if (selection) field.setSelectionRange(...selection);
+      }
+    }
+  });
+  if (focused instanceof HTMLElement && focused.id && !focused.isConnected) {
+    document.getElementById(focused.id)?.focus({ preventScroll: true });
+  }
+  appRoot.querySelector("main")!.scrollTop = scroll;
   bindEvents(s);
 }
 
 function bindEvents(s: DashboardSnapshot): void {
   const api = window.rc;
-
+  const reveal = document.getElementById("reveal");
+  if (reveal) reveal.onclick = () => { revealPassword = !revealPassword; render(); };
   appRoot.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((btn) => {
     btn.onclick = () => {
+      revealPassword = false;
+      appRoot.querySelector("main")!.scrollTop = 0;
       currentTab = btn.dataset.nav as TabId;
       render();
     };
@@ -727,7 +686,11 @@ function bindEvents(s: DashboardSnapshot): void {
     btnSavePass.onclick = async () => {
       const val = (document.getElementById("input-new-pass") as HTMLInputElement).value;
       const res = await api?.setPassword(val);
-      if (res?.ok) showToast("Erişim şifresi güncellendi");
+      if (res?.ok) {
+        const field = document.querySelector<HTMLInputElement>("#input-new-pass");
+        if (field) field.value = "";
+        showToast("Erişim şifresi güncellendi");
+      }
       else showToast(res?.error ?? "Şifre güncellenemedi");
     };
   }
@@ -769,10 +732,12 @@ function bindEvents(s: DashboardSnapshot): void {
   if (btnManualConnect) {
     btnManualConnect.onclick = () => {
       const t = readManual();
+      if (!t.lanAddress && !t.deviceId) return showToast("IP adresi veya cihaz kodu girin.");
+      if (!t.lanAddress && !s.wanSignalUrl) return showToast("Ayarlardan internet sunucusu ekleyin.");
       void api?.openViewer({
         ...t,
-        signalUrl: s.wanSignalUrl || undefined,
-        accessToken: s.wanAccessToken || undefined,
+        signalUrl: t.lanAddress ? undefined : s.wanSignalUrl,
+        accessToken: t.lanAddress ? undefined : s.wanAccessToken,
       });
     };
   }
@@ -780,7 +745,9 @@ function bindEvents(s: DashboardSnapshot): void {
   const btnManualSave = document.getElementById("btn-manual-save");
   if (btnManualSave) {
     btnManualSave.onclick = async () => {
-      await api?.saveDevice(readManual());
+      const target = readManual();
+      if (!target.lanAddress && !target.deviceId) return showToast("IP adresi veya cihaz kodu girin.");
+      await api?.saveDevice(target);
       showToast("Cihaz kaydedildi");
     };
   }
@@ -788,7 +755,14 @@ function bindEvents(s: DashboardSnapshot): void {
   appRoot.querySelectorAll<HTMLButtonElement>("[data-connect-saved]").forEach((btn) => {
     btn.onclick = () => {
       const dev = s.savedDevices.find((d) => d.id === btn.dataset.connectSaved);
-      if (dev) void api?.openViewer(dev);
+      if (dev && !dev.lanAddress && !dev.signalUrl && !s.wanSignalUrl) {
+        return showToast("Ayarlardan internet sunucusu ekleyin.");
+      }
+      if (dev) void api?.openViewer({
+        ...dev,
+        signalUrl: dev.signalUrl || s.wanSignalUrl,
+        accessToken: !dev.lanAddress && (!dev.signalUrl || dev.signalUrl === s.wanSignalUrl) ? s.wanAccessToken : undefined,
+      });
     };
   });
 
@@ -845,8 +819,9 @@ function bindEvents(s: DashboardSnapshot): void {
   if (btnSaveLan) {
     btnSaveLan.onclick = async () => {
       const port = Number((document.getElementById("input-lan-port") as HTMLInputElement).value);
-      await api?.setLanSettings({ enabled: true, port, discoveryEnabled: true });
-      showToast(`LAN sunucusu :${port} portunda güncellendi`);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535) return showToast("1024 ile 65535 arasında bir port girin.");
+      const result = await api?.setLanSettings({ enabled: true, port, discoveryEnabled: true });
+      showToast(result?.ok ? "Yerel ağ hazır" : result?.error || "Yerel ağ başlatılamadı");
     };
   }
 
@@ -875,7 +850,9 @@ function bindEvents(s: DashboardSnapshot): void {
     btnSavePin.onclick = async () => {
       const pin = (document.getElementById("input-blackout-pin") as HTMLInputElement).value;
       const res = await api?.setBlackoutPin(pin);
-      showToast(res?.ok ? "Blackout PIN kaydedildi" : "En az 4 rakam girin");
+      const field = document.querySelector<HTMLInputElement>("#input-blackout-pin");
+      if (res?.ok && field) field.value = "";
+      showToast(res?.ok ? "PIN kaydedildi" : "En az 4 rakam girin");
     };
   }
 
@@ -925,6 +902,12 @@ async function boot(): Promise<void> {
     snapshot = await window.rc.getSnapshot();
     window.rc.onSnapshot((next) => {
       snapshot = next;
+      const active = document.activeElement;
+      // Keep native pickers and slider drags intact while discovery updates arrive.
+      if (active instanceof HTMLSelectElement || (active instanceof HTMLInputElement && active.type === "range")) {
+        active.onblur = () => queueMicrotask(render);
+        return;
+      }
       render();
     });
   } else {

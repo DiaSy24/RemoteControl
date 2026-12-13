@@ -85,7 +85,17 @@ export class PointerController {
     };
   }
 
+  private releases = new Set<ReturnType<typeof setTimeout>>();
+  private events = new AbortController();
+  dispose(): void {
+    this.events.abort();
+    this.releases.forEach(clearTimeout);
+    this.releases.clear();
+    if (document.pointerLockElement === this.video) document.exitPointerLock();
+  }
+
   private bind(): void {
+    const held = new Set<number>();
     this.video.addEventListener("contextmenu", (e) => e.preventDefault());
 
     // --- Desktop Mouse ---
@@ -101,6 +111,8 @@ export class PointerController {
 
     this.video.addEventListener("mousedown", (e) => {
       if (!this.isReady()) return;
+      held.add(e.button);
+      this.video.focus();
       e.preventDefault();
       const rel = document.pointerLockElement === this.video;
       const pt = rel ? { x: 0, y: 0 } : this.normCoords(e.clientX, e.clientY);
@@ -111,14 +123,14 @@ export class PointerController {
     });
 
     window.addEventListener("mouseup", (e) => {
-      if (!this.isReady()) return;
+      if (!held.delete(e.button)) return;
       const rel = document.pointerLockElement === this.video;
       const pt = rel ? { x: 0, y: 0 } : this.normCoords(e.clientX, e.clientY);
       this.send(
         { type: "mouse-button", button: mapBrowserButton(e.button), down: false, x: pt.x, y: pt.y, relative: rel },
         true,
       );
-    });
+    }, { signal: this.events.signal });
 
     this.video.addEventListener(
       "wheel",
@@ -191,9 +203,11 @@ export class PointerController {
         if (this.activeTouches.size === 0 && !this.touchMoved && performance.now() - this.touchStartAt < 260) {
           const btn = this.maxTouchCount >= 2 ? MouseButtonCode.Right : MouseButtonCode.Left;
           this.send({ type: "mouse-button", button: btn, down: true, x: 0, y: 0, relative: true }, true);
-          setTimeout(() => {
+          const release = setTimeout(() => {
+            this.releases.delete(release);
             this.send({ type: "mouse-button", button: btn, down: false, x: 0, y: 0, relative: true }, true);
           }, 35);
+          this.releases.add(release);
         }
       },
       { passive: false },

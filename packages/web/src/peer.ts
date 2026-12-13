@@ -67,6 +67,7 @@ export class RemotePeerClient {
       }
     }
 
+    if (this.closed) return;
     const wsUrl = new URL(`${wsBase}/ws`);
     wsUrl.searchParams.set("role", "client");
     if (opts.deviceId) wsUrl.searchParams.set("deviceId", opts.deviceId);
@@ -92,7 +93,11 @@ export class RemotePeerClient {
 
       if (msg.type === "offer") {
         if (msg.lanDirect) this.lanDirect = true;
-        await this.handleOffer(msg.peerId, msg.sdp, iceServers, opts);
+        try {
+          await this.handleOffer(msg.peerId, msg.sdp, iceServers, opts);
+        } catch {
+          if (!this.closed) this.callbacks.onDisconnect("Yayın bağlantısı kurulamadı.");
+        }
       } else if (msg.type === "candidate" && this.pc) {
         await this.pc.addIceCandidate(msg.candidate).catch(() => {});
       } else if (msg.type === "bye") {
@@ -102,7 +107,7 @@ export class RemotePeerClient {
     };
 
     ws.onerror = () => {
-      if (!this.closed) this.callbacks.onStatus("error", "Sinyal bağlantısı kurulamadı");
+      if (!this.closed && this.pc?.connectionState !== "connected") this.callbacks.onStatus("error", "Sinyal bağlantısı kurulamadı");
     };
 
     ws.onclose = () => {
@@ -138,13 +143,14 @@ export class RemotePeerClient {
     };
 
     pc.ontrack = (ev) => {
-      if (ev.streams[0]) {
+      if (!this.closed && this.pc === pc && ev.streams[0]) {
         this.callbacks.onStream(ev.streams[0]);
       }
       this.applyPlayoutDelay(this.lowLatencyPlayout);
     };
 
     pc.onconnectionstatechange = () => {
+      if (this.closed || this.pc !== pc) return;
       if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
         this.callbacks.onStatus(pc.connectionState, "Bağlantı kesildi");
       }
@@ -154,6 +160,9 @@ export class RemotePeerClient {
       const ch = ev.channel;
       if (ch.label === DATA_CHANNEL_CONTROL) {
         this.controlCh = ch;
+        ch.onclose = () => {
+          if (!this.closed && this.pc === pc) this.callbacks.onDisconnect("Bağlantı kesildi");
+        };
         ch.onopen = () => {
           this.sendControl({
             type: "auth",
@@ -163,7 +172,7 @@ export class RemotePeerClient {
           });
         };
         ch.onmessage = (m) => {
-          if (typeof m.data === "string") {
+          if (!this.closed && this.pc === pc && typeof m.data === "string") {
             try {
               this.callbacks.onControl(JSON.parse(m.data) as HostControlMessage);
             } catch {}
