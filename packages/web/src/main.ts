@@ -97,6 +97,8 @@ function formatDeviceCodeDraft(raw: string): string {
 let lanInfo: LanHostInfo | null = null;
 let connectMode: "lan" | "wan" = "wan";
 let showPassword = false;
+let refreshingApp = false;
+let swReloading = false;
 const drafts = new Map<string, string>();
 let connected = isDemo;
 let authenticated = isDemo;
@@ -200,6 +202,91 @@ async function detectLanOrigin(): Promise<void> {
   connectMode = "wan";
 }
 
+function cleanupRefreshQueryParam(): void {
+  try {
+    const u = new URL(location.href);
+    if (!u.searchParams.has("_r")) return;
+    u.searchParams.delete("_r");
+    history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+  } catch {}
+}
+
+function setupPwaAutoUpdate(): void {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (swReloading || connected || peer) return;
+    swReloading = true;
+    location.reload();
+  });
+}
+
+function checkForPwaUpdate(): void {
+  if (!("serviceWorker" in navigator) || connected || peer) return;
+  void navigator.serviceWorker
+    .getRegistration()
+    .then((reg) => reg?.update())
+    .catch(() => {});
+}
+
+async function hardRefreshApp(btn?: HTMLButtonElement | null): Promise<void> {
+  if (refreshingApp) return;
+  refreshingApp = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add("spinning");
+  }
+  statusIsError = false;
+  statusMessage = "Güncelleme denetleniyor...";
+  const stEl = document.getElementById("connect-status");
+  if (stEl) {
+    stEl.textContent = statusMessage;
+    stEl.classList.remove("error");
+  }
+
+  // Verify server reachability before clearing Service Worker & Cache Storage
+  // so an accidental offline tap never bricks the installed PWA.
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const probe = await fetch(`/?rc-refresh-check=${Date.now()}`, {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    if (!probe.ok) throw new Error(`HTTP ${probe.status}`);
+  } catch {
+    clearTimeout(timer);
+    refreshingApp = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("spinning");
+    }
+    statusIsError = true;
+    statusMessage = "Sunucuya ulaşılamadı. Bağlantınızı kontrol edip tekrar deneyin.";
+    const el = document.getElementById("connect-status");
+    if (el) {
+      el.textContent = statusMessage;
+      el.classList.add("error");
+    }
+    return;
+  }
+  clearTimeout(timer);
+
+  try {
+    if ("serviceWorker" in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+    }
+    if ("caches" in window) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k).catch(() => false)));
+    }
+  } catch {}
+
+  const nextUrl = new URL(location.href);
+  nextUrl.searchParams.set("_r", String(Date.now()));
+  location.replace(nextUrl.toString());
+}
+
 function renderConnectScreen(): void {
   const isLanHosted = Boolean(lanInfo);
   const isWanMode = !isLanHosted || connectMode === "wan";
@@ -211,6 +298,9 @@ function renderConnectScreen(): void {
 
   root.innerHTML = `
     <div class="connect-screen">
+      <button type="button" class="refresh-app-btn ${refreshingApp ? "spinning" : ""}" id="btn-refresh-app" aria-label="Uygulamayı yenile ve güncelle" title="Güncelle ve yenile" ${refreshingApp ? "disabled" : ""}>
+        ${icon("refresh")}
+      </button>
       <form id="connect-form" class="connect-card">
         <div class="brand-row">
           <div class="brand-icon">${icon("devices")}</div>
@@ -295,6 +385,11 @@ function renderConnectScreen(): void {
     const label = input.closest(".field")?.querySelector("label");
     if (label) label.htmlFor = input.id;
   });
+
+  const btnRefreshApp = document.getElementById("btn-refresh-app") as HTMLButtonElement | null;
+  if (btnRefreshApp) {
+    btnRefreshApp.onclick = () => void hardRefreshApp(btnRefreshApp);
+  }
 
   const btnTogglePass = document.getElementById("btn-toggle-pass");
   if (btnTogglePass) {
@@ -951,8 +1046,11 @@ function startSession(opts: {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!authenticated) return;
   const visible = document.visibilityState === "visible";
+  if (!authenticated) {
+    if (visible) checkForPwaUpdate();
+    return;
+  }
   if (joystickMode?.isActive) {
     joystickMode.onVisibilityChange(visible);
     return;
@@ -961,12 +1059,15 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function init(): Promise<void> {
+  cleanupRefreshQueryParam();
+  setupPwaAutoUpdate();
   if (isDemo) {
     mountSessionStage();
     return;
   }
   await detectLanOrigin();
   renderConnectScreen();
+  checkForPwaUpdate();
 }
 
 void init();

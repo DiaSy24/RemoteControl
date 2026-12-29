@@ -151,7 +151,25 @@ export default {
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const path = url.pathname.toLowerCase();
+      const isNoCacheShell =
+        path === "/" ||
+        path === "/index.html" ||
+        path === "/sw.js" ||
+        path === "/registersw.js" ||
+        path === "/manifest.webmanifest" ||
+        (assetRes.headers.get("Content-Type") || "").includes("text/html");
+      if (isNoCacheShell) {
+        const headers = new Headers(assetRes.headers);
+        headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
+        return new Response(assetRes.body, {
+          status: assetRes.status,
+          statusText: assetRes.statusText,
+          headers,
+        });
+      }
+      return assetRes;
     }
 
     return new Response("RemoteControl Signaling Server", { status: 200 });

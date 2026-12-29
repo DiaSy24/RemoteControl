@@ -56,6 +56,7 @@ export interface HostConfig {
   };
   autostart: boolean;
   startMinimized: boolean;
+  runAsAdmin: boolean;
   update: {
     autoCheck: boolean;
   };
@@ -150,6 +151,7 @@ export function createDefaultConfig(): HostConfig {
     },
     autostart: false,
     startMinimized: false,
+    runAsAdmin: false,
     update: {
       autoCheck: true,
     },

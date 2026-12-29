@@ -19,6 +19,7 @@ const paths = {
   moon: "M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z",
   target: "M12 3v3m0 12v3M3 12h3m12 0h3 M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10z",
   trash: "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13",
+  refresh: "M21 12a9 9 0 1 1-2.64-6.36L21 8 M21 3v5h-5",
 };
 export function icon(name: keyof typeof paths): string {
   return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;

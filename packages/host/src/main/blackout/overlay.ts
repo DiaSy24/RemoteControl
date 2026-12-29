@@ -1,6 +1,6 @@
 import { BrowserWindow, screen } from "electron";
 import { escapeHtml, icon } from "../../../../shared/src/ui.js";
-import { excludeFromCapture } from "../win32.js";
+import { excludeFromCapture, isProcessElevated } from "../win32.js";
 
 function overlayHtml(message: string, pinDots: number): string {
   const dots = "•".repeat(pinDots);
@@ -77,7 +77,11 @@ export class BlackoutOverlay {
         fullscreenable: false,
         hasShadow: false,
         alwaysOnTop: true,
-        webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: !(process.platform === "win32" && isProcessElevated()),
+        },
       });
       win.setAlwaysOnTop(true, "screen-saver");
       win.setIgnoreMouseEvents(true);

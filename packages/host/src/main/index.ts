@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   clipboard,
   desktopCapturer,
+  dialog,
   globalShortcut,
   ipcMain,
   screen,
@@ -43,6 +44,11 @@ import {
 import { effectiveScreenId, listScreens } from "./displays.js";
 import { GamepadInjector } from "./gamepad.js";
 import { getWindowIconPath } from "./icon.js";
+import {
+  requestRunningInstanceFocus,
+  startInstanceFocusServer,
+  type InstanceFocusServer,
+} from "./instance-bridge.js";
 import { InputGuard } from "./input-guard.js";
 import { InputInjector } from "./input.js";
 import { LanDiscovery } from "./lan-discovery.js";
@@ -55,11 +61,16 @@ import {
 import { setActiveClientCount } from "./power.js";
 import { WanSignalingClient, type WanStatus } from "./signaling.js";
 import { AppTray } from "./tray.js";
-import { relaunchAsAdmin } from "./uac.js";
+import {
+  NO_AUTO_ELEVATE_FLAG,
+  SHOW_DASHBOARD_FLAG,
+  parseRelaunchWaitPid,
+  relaunchAsAdmin,
+} from "./uac.js";
 import { Updater } from "./updater.js";
 import { installVigemBusDriver } from "./vigem.js";
 import { closeAllViewers, openViewerWindow } from "./viewer-windows.js";
-import { isProcessElevated } from "./win32.js";
+import { allowAnyForeground, isProcessElevated } from "./win32.js";
 import { sendLocalWakeOnLan } from "./wol.js";
 
 // CRITICAL: Disable Windows Graphics Capture (WGC) so Electron 43 uses DXGI
@@ -75,16 +86,24 @@ app.commandLine.appendSwitch(
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("enable-gpu-rasterization");
 
+// Electron 43 / Chromium Windows renderer & GPU sandbox (AppContainer/LPAC)
+// crashes under elevated administrator tokens when installed in per-user
+// %LocalAppData%\Programs, leaving windows stuck on a blank gray screen.
+// Keep full sandboxing for normal launches; disable sandbox only when elevated.
+const runningElevated = process.platform === "win32" && isProcessElevated();
+if (runningElevated) {
+  app.commandLine.appendSwitch("no-sandbox");
+  app.commandLine.appendSwitch("disable-gpu-sandbox");
+}
+
 // Ensure complete isolation from any other Electron app (like RemotePlay).
 app.setName("RemoteControl");
 if (process.platform === "win32") {
   app.setAppUserModelId("com.remotecontrol.app");
 }
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-}
+const relaunchWaitPid = parseRelaunchWaitPid(process.argv);
+const initialLock = app.requestSingleInstanceLock();
 
 interface ConnectedPeer {
   peerId: string;
@@ -112,6 +131,7 @@ let clipboardSync: ClipboardSync;
 let blackout: BlackoutController;
 let inputGuard: InputGuard;
 let updater: Updater;
+let instanceFocusServer: InstanceFocusServer | null = null;
 let isQuitting = false;
 
 const connectedPeers = new Map<string, ConnectedPeer>();
@@ -191,6 +211,7 @@ function buildSnapshot() {
     clipboardSync: cfg.clipboardSync,
     autostart: getAutoStartEnabled(),
     startMinimized: cfg.startMinimized,
+    runAsAdmin: cfg.runAsAdmin,
     connectedClients: [...connectedPeers.values()],
     discoveredHosts,
     savedDevices: cfg.savedDevices,
@@ -249,7 +270,7 @@ function createCaptureWindow(): void {
       preload: PRELOAD_PATH,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: !runningElevated,
       backgroundThrottling: false,
     },
   });
@@ -259,6 +280,15 @@ function createCaptureWindow(): void {
     void captureWindow.loadURL(`${devUrl}/capture.html`);
   } else {
     void captureWindow.loadFile(join(RENDERER_DIR, "capture.html"));
+  }
+}
+
+function loadDashboardUrl(win: BrowserWindow): void {
+  const devUrl = process.env["ELECTRON_RENDERER_URL"];
+  if (devUrl) {
+    void win.loadURL(`${devUrl}/app.html`);
+  } else {
+    void win.loadFile(join(RENDERER_DIR, "app.html"));
   }
 }
 
@@ -283,8 +313,26 @@ function openDashboardWindow(): void {
       preload: PRELOAD_PATH,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: !runningElevated,
     },
+  });
+
+  let rendererReloadAttempts = 0;
+  dashboardWindow.webContents.on("render-process-gone", (_e, details) => {
+    console.error("[remotecontrol] dashboard renderer gone:", details);
+    if (!dashboardWindow || dashboardWindow.isDestroyed() || isQuitting) return;
+    if (rendererReloadAttempts < 1) {
+      rendererReloadAttempts++;
+      setTimeout(() => {
+        if (dashboardWindow && !dashboardWindow.isDestroyed()) {
+          loadDashboardUrl(dashboardWindow);
+        }
+      }, 250);
+    }
+  });
+
+  dashboardWindow.webContents.on("did-fail-load", (_e, errorCode, errorDescription) => {
+    console.error("[remotecontrol] dashboard failed to load:", errorCode, errorDescription);
   });
 
   dashboardWindow.on("close", (e) => {
@@ -294,12 +342,7 @@ function openDashboardWindow(): void {
     }
   });
 
-  const devUrl = process.env["ELECTRON_RENDERER_URL"];
-  if (devUrl) {
-    void dashboardWindow.loadURL(`${devUrl}/app.html`);
-  } else {
-    void dashboardWindow.loadFile(join(RENDERER_DIR, "app.html"));
-  }
+  loadDashboardUrl(dashboardWindow);
 }
 
 async function restartNetworking(): Promise<void> {
@@ -517,11 +560,73 @@ function registerIpc(): void {
     },
   );
 
-  ipcMain.handle("rc:relaunch-admin", () => {
+  ipcMain.handle("rc:set-run-as-admin", async (_e, enabled: boolean) => {
+    const next = Boolean(enabled);
+    if (!next) {
+      updateConfig((c) => {
+        c.runAsAdmin = false;
+      });
+      pushSnapshot();
+      return { ok: true, restarted: false };
+    }
+
+    if (process.platform !== "win32" || isProcessElevated()) {
+      updateConfig((c) => {
+        c.runAsAdmin = true;
+      });
+      pushSnapshot();
+      return { ok: true, restarted: false };
+    }
+
+    const dialogOptions: Electron.MessageBoxOptions = {
+      type: "warning",
+      title: "Yönetici Yetkisiyle Yeniden Başlat",
+      message: "Uygulama yönetici yetkisiyle yeniden başlatılacak",
+      detail:
+        "RemoteControl şu an yönetici yetkisiyle çalışmıyor. Bu seçeneği etkinleştirmek için uygulama kapatılıp yönetici yetkisiyle yeniden başlatılacak. Devam etmek istiyor musunuz?",
+      buttons: ["Yeniden Başlat", "İptal"],
+      defaultId: 0,
+      cancelId: 1,
+      noLink: true,
+    };
+
+    const choice =
+      dashboardWindow && !dashboardWindow.isDestroyed()
+        ? await dialog.showMessageBox(dashboardWindow, dialogOptions)
+        : await dialog.showMessageBox(dialogOptions);
+
+    if (choice.response !== 0) {
+      pushSnapshot();
+      return { ok: false, cancelled: true };
+    }
+
+    updateConfig((c) => {
+      c.runAsAdmin = true;
+    });
     updater?.holdInstallOnQuit();
-    const ok = relaunchAsAdmin();
-    if (!ok) updater?.releaseInstallOnQuit();
-    return ok;
+    const res = await relaunchAsAdmin({ waitPid: process.pid, forceShowDashboard: true });
+    if (!res.ok) {
+      updateConfig((c) => {
+        c.runAsAdmin = false;
+      });
+      updater?.releaseInstallOnQuit();
+      pushSnapshot();
+      return { ok: false, cancelled: res.cancelled, error: res.error };
+    }
+
+    void quitForElevatedRelaunch();
+    return { ok: true, restarted: true };
+  });
+
+  ipcMain.handle("rc:relaunch-admin", async () => {
+    updater?.holdInstallOnQuit();
+    const res = await relaunchAsAdmin({ waitPid: process.pid, forceShowDashboard: true });
+    if (!res.ok) {
+      updater?.releaseInstallOnQuit();
+      return false;
+    }
+    void quitForElevatedRelaunch();
+    return true;
   });
 
   ipcMain.handle("rc:install-vigem", async () => {
@@ -901,13 +1006,74 @@ function onPeerCountChanged(): void {
   pushSnapshot();
 }
 
-app.on("second-instance", () => {
-  openDashboardWindow();
-});
+async function quitForElevatedRelaunch(): Promise<void> {
+  isQuitting = true;
+  try {
+    await instanceFocusServer?.stop();
+  } catch {}
+  instanceFocusServer = null;
+  app.releaseSingleInstanceLock();
+  app.quit();
+  setTimeout(() => app.exit(0), 2500).unref();
+}
 
-app.whenReady().then(async () => {
+async function waitForSingleInstanceLock(timeoutMs = 6000): Promise<boolean> {
+  if (initialLock) return true;
+  if (!relaunchWaitPid) return false;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 150));
+    if (app.requestSingleInstanceLock()) return true;
+  }
+  return false;
+}
+
+async function bootstrap(): Promise<void> {
+  const gotLock = await waitForSingleInstanceLock();
+  if (!gotLock) {
+    await requestRunningInstanceFocus(app.getPath("userData"));
+    app.exit(0);
+    return;
+  }
+
+  app.on("second-instance", () => {
+    if (process.platform === "win32") allowAnyForeground();
+    openDashboardWindow();
+  });
+
+  await app.whenReady();
+
   initConfigStore(app.getPath("userData"));
   const cfg = loadConfig();
+  const startMinimized =
+    (process.argv.includes("--minimized") || cfg.startMinimized) &&
+    !process.argv.includes(SHOW_DASHBOARD_FLAG);
+
+  if (
+    process.platform === "win32" &&
+    cfg.runAsAdmin &&
+    !runningElevated &&
+    !process.argv.includes(NO_AUTO_ELEVATE_FLAG)
+  ) {
+    const res = await relaunchAsAdmin({
+      waitPid: process.pid,
+      forceShowDashboard: !startMinimized,
+    });
+    if (res.ok) {
+      await quitForElevatedRelaunch();
+      return;
+    }
+    console.warn("[remotecontrol] startup elevation skipped/cancelled:", res.error);
+  }
+
+  try {
+    instanceFocusServer = await startInstanceFocusServer(app.getPath("userData"), () => {
+      if (process.platform === "win32") allowAnyForeground();
+      openDashboardWindow();
+    });
+  } catch (err) {
+    console.warn("[remotecontrol] instance focus server failed:", err);
+  }
 
   inputInjector = new InputInjector(() => effectiveScreenId(loadConfig().activeScreenId));
   gamepadInjector = new GamepadInjector();
@@ -1000,11 +1166,12 @@ app.whenReady().then(async () => {
 
   await restartNetworking();
 
-  const startMinimized = process.argv.includes("--minimized") || cfg.startMinimized;
   if (!startMinimized) {
     openDashboardWindow();
   }
-});
+}
+
+void bootstrap();
 
 app.on("before-quit", () => {
   isQuitting = true;
@@ -1018,6 +1185,8 @@ app.on("before-quit", () => {
   lanDiscovery?.stop();
   void lanServer?.stop();
   wanClient?.stop();
+  void instanceFocusServer?.stop();
+  instanceFocusServer = null;
   tray?.destroy();
 });
 

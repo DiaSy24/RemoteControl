@@ -38,6 +38,7 @@ export interface DashboardSnapshot {
   clipboardSync: boolean;
   autostart: boolean;
   startMinimized: boolean;
+  runAsAdmin: boolean;
   connectedClients: Array<{
     peerId: string;
     label: string;
@@ -92,6 +93,10 @@ const api = {
     ipcRenderer.invoke("rc:set-blackout-pin", pin),
   setAutostart: (enabled: boolean, startMinimized: boolean): Promise<void> =>
     ipcRenderer.invoke("rc:set-autostart", { enabled, startMinimized }),
+  setRunAsAdmin: (
+    enabled: boolean,
+  ): Promise<{ ok: boolean; restarted?: boolean; cancelled?: boolean; error?: string }> =>
+    ipcRenderer.invoke("rc:set-run-as-admin", enabled),
   relaunchAsAdmin: (): Promise<boolean> => ipcRenderer.invoke("rc:relaunch-admin"),
   installVigemBus: (): Promise<{
     ok: boolean;

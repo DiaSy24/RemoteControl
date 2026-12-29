@@ -74,6 +74,7 @@ function createMockSnapshot(): DashboardSnapshot {
     clipboardSync: true,
     autostart: true,
     startMinimized: false,
+    runAsAdmin: false,
     connectedClients: [
       { peerId: "lan-demo-1", label: "Pixel 9 Pro (LAN)", lanDirect: true, transport: "lan-direct", connectedAt: Date.now() - 45000 },
     ],
@@ -674,14 +675,17 @@ function renderSystem(s: DashboardSnapshot): string {
         </div>
         <div class="switch-row">
           <div>
-            <div>Yönetici Yetkisi (UAC / Yönetici Pencereleri)</div>
-            <div class="muted">${s.capabilities.elevated ? "Yönetici olarak çalışıyor — tüm pencereler kontrol edilebilir." : "Yönetici pencerelerini kontrol etmek için yükseltin."}</div>
+            <div class="row" style="gap:8px">
+              <span>Yönetici Yetkisiyle Başlat</span>
+              ${s.capabilities.elevated ? `<span class="badge green">Yönetici Aktif</span>` : ""}
+            </div>
+            <div class="muted">${
+              s.capabilities.elevated
+                ? "Yönetici olarak çalışıyor — UAC ve yönetici pencereleri kontrol edilebilir."
+                : "İşaretlendiğinde uygulama yönetici yetkisiyle yeniden başlatılır (UAC ve yönetici pencereleri için)."
+            }</div>
           </div>
-          ${
-            s.capabilities.elevated
-              ? `<span class="badge green">Aktif</span>`
-              : `<button class="btn sm" id="btn-elevate">Yönetici Başlat</button>`
-          }
+          <input type="checkbox" id="chk-run-as-admin" ${s.runAsAdmin ? "checked" : ""} />
         </div>
         <div class="switch-row">
           <div>
@@ -1060,8 +1064,37 @@ function bindEvents(s: DashboardSnapshot): void {
   const chkAuto = document.getElementById("chk-autostart") as HTMLInputElement | null;
   if (chkAuto) chkAuto.onchange = () => void api?.setAutostart(chkAuto.checked, s.startMinimized);
 
-  const btnElevate = document.getElementById("btn-elevate");
-  if (btnElevate) btnElevate.onclick = () => void api?.relaunchAsAdmin();
+  const chkRunAsAdmin = document.getElementById("chk-run-as-admin") as HTMLInputElement | null;
+  if (chkRunAsAdmin) {
+    chkRunAsAdmin.onchange = async () => {
+      const wantEnabled = chkRunAsAdmin.checked;
+      if (!api) {
+        s.runAsAdmin = wantEnabled;
+        showToast(wantEnabled ? "Yönetici yetkisiyle başlatma açıldı" : "Yönetici yetkisiyle başlatma kapatıldı");
+        render();
+        return;
+      }
+      chkRunAsAdmin.disabled = true;
+      const res = await api.setRunAsAdmin(wantEnabled);
+      chkRunAsAdmin.disabled = false;
+      if (!res?.ok) {
+        chkRunAsAdmin.checked = s.runAsAdmin;
+        if (res?.error) showToast(res.error);
+        return;
+      }
+      if (res.restarted) {
+        showToast("Yönetici yetkisiyle yeniden başlatılıyor…");
+      } else if (wantEnabled) {
+        showToast("Uygulama bundan sonra yönetici yetkisiyle başlatılacak");
+      } else {
+        showToast(
+          s.capabilities.elevated
+            ? "Bir sonraki açılışta normal yetkiyle başlatılacak"
+            : "Yönetici yetkisiyle başlatma kapatıldı",
+        );
+      }
+    };
+  }
 
   const btnInstallVigem = document.getElementById("btn-install-vigem") as HTMLButtonElement | null;
   if (btnInstallVigem) {

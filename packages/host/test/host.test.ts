@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,8 +28,20 @@ import {
   verifySecret,
 } from "../src/main/config.ts";
 import { parseDiscoveryBeacon } from "../src/main/lan-discovery.ts";
+import {
+  instanceBridgePath,
+  requestRunningInstanceFocus,
+  startInstanceFocusServer,
+} from "../src/main/instance-bridge.ts";
 import { LanServer } from "../src/main/lan-server.ts";
 import { WanSignalingClient } from "../src/main/signaling.ts";
+import {
+  NO_AUTO_ELEVATE_FLAG,
+  RELAUNCH_WAIT_PID_FLAG,
+  SHOW_DASHBOARD_FLAG,
+  buildRelaunchArgs,
+  parseRelaunchWaitPid,
+} from "../src/main/uac.ts";
 import { buildMagicPacket } from "../src/main/wol.ts";
 
 test("config scrypt secret hashing, password verification, and resume tokens", () => {
@@ -381,4 +393,97 @@ test("GamepadInjector keyboard fallback maps racing-arrows (NFS), racing-wasd, a
   assert.equal(mouse.get("left"), false);
   assert.equal(mouse.get("right"), false);
   assert.equal(keys.get("KeyW"), false);
+});
+
+test("instance-bridge focuses running instance across loopback with token auth and cleans up", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-inst-"));
+  let focusCount = 0;
+  const server = await startInstanceFocusServer(dir, () => {
+    focusCount++;
+  });
+  try {
+    assert.equal(existsSync(instanceBridgePath(dir)), true);
+
+    const ok = await requestRunningInstanceFocus(dir);
+    assert.equal(ok, true);
+    assert.equal(focusCount, 1);
+
+    // Wrong token must be rejected
+    const badRes = await fetch(`http://127.0.0.1:${server.port}/focus`, {
+      method: "POST",
+      headers: { "X-RC-Token": "wrong-token" },
+    });
+    assert.equal(badRes.status, 403);
+    assert.equal(focusCount, 1);
+  } finally {
+    await server.stop();
+  }
+
+  assert.equal(existsSync(instanceBridgePath(dir)), false);
+  assert.equal(await requestRunningInstanceFocus(dir), false);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("uac relaunch arg helpers parse wait PID and strip internal/minimized flags", () => {
+  assert.equal(parseRelaunchWaitPid(["exe", "--foo", `${RELAUNCH_WAIT_PID_FLAG}4321`]), 4321);
+  assert.equal(parseRelaunchWaitPid(["exe", `${RELAUNCH_WAIT_PID_FLAG}bad`]), null);
+  assert.equal(parseRelaunchWaitPid(["exe"]), null);
+
+  const built = buildRelaunchArgs(
+    ["RemoteControl.exe", "--minimized", `${RELAUNCH_WAIT_PID_FLAG}111`, SHOW_DASHBOARD_FLAG, NO_AUTO_ELEVATE_FLAG, "--custom"],
+    { waitPid: 9876, forceShowDashboard: true },
+  );
+  assert.deepEqual(built, ["--custom", `${RELAUNCH_WAIT_PID_FLAG}9876`, SHOW_DASHBOARD_FLAG]);
+
+  const preservedMin = buildRelaunchArgs(
+    ["RemoteControl.exe", "--minimized"],
+    { waitPid: 555, forceShowDashboard: false },
+  );
+  assert.deepEqual(preservedMin, ["--minimized", `${RELAUNCH_WAIT_PID_FLAG}555`]);
+});
+
+test("config persists runAsAdmin flag defaulting to false", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-admin-cfg-"));
+  try {
+    const def = createDefaultConfig();
+    assert.equal(def.runAsAdmin, false);
+
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ runAsAdmin: true }), "utf8");
+    const loaded = initConfigStore(dir);
+    assert.equal(loaded.runAsAdmin, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LanServer sets no-cache on PWA shell/SW files and immutable cache on hashed assets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-static-"));
+  mkdirSync(join(dir, "assets"), { recursive: true });
+  writeFileSync(join(dir, "index.html"), "<!doctype html><title>RC</title>", "utf8");
+  writeFileSync(join(dir, "sw.js"), "self.skipWaiting();", "utf8");
+  writeFileSync(join(dir, "registerSW.js"), "// sw", "utf8");
+  writeFileSync(join(dir, "manifest.webmanifest"), "{}", "utf8");
+  writeFileSync(join(dir, "assets", "index-abc123.js"), "console.log(1);", "utf8");
+
+  const server = new LanServer(
+    dir,
+    {
+      getInfo: () => ({ deviceId: "TEST", hostName: "Test", screensCount: 1, maxRefreshRate: 60, lanPort: 0 }),
+    },
+    { onClientJoined() {}, onClientLeft() {}, onClientSignal() {} },
+  );
+  const port = await server.start(0);
+  try {
+    for (const p of ["/", "/index.html", "/sw.js", "/registerSW.js", "/manifest.webmanifest"]) {
+      const res = await fetch(`http://127.0.0.1:${port}${p}`);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("cache-control"), "no-cache, no-store, must-revalidate", `Wrong Cache-Control for ${p}`);
+    }
+    const assetRes = await fetch(`http://127.0.0.1:${port}/assets/index-abc123.js`);
+    assert.equal(assetRes.status, 200);
+    assert.equal(assetRes.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  } finally {
+    await server.stop();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

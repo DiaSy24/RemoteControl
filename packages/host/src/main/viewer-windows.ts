@@ -1,6 +1,7 @@
 import { BrowserWindow } from "electron";
 import { join } from "node:path";
 import { getWindowIconPath } from "./icon.js";
+import { isProcessElevated } from "./win32.js";
 
 export interface ViewerTarget {
   name: string;
@@ -33,7 +34,7 @@ export function openViewerWindow(
       preload: preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: true,
+      sandbox: !(process.platform === "win32" && isProcessElevated()),
     },
   });
 

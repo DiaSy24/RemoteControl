@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import { networkInterfaces } from "node:os";
-import { extname, join, normalize, resolve } from "node:path";
+import { basename, extname, join, normalize, resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { SignalMessage } from "@remotecontrol/shared";
 
@@ -280,9 +280,20 @@ export class LanServer {
     }
 
     const ext = extname(filePath).toLowerCase();
+    const base = basename(filePath).toLowerCase();
+    const noCache =
+      ext === ".html" ||
+      ext === ".webmanifest" ||
+      base === "sw.js" ||
+      base === "registersw.js";
+    const cacheControl = noCache
+      ? "no-cache, no-store, must-revalidate"
+      : relPath.startsWith("/assets/")
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=3600";
     res.writeHead(200, {
       "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
-      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+      "Cache-Control": cacheControl,
     });
     createReadStream(filePath).pipe(res);
   }
