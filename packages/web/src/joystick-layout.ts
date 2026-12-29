@@ -9,8 +9,10 @@ import {
   MouseButtonCode,
   type GamepadKeyProfile,
 } from "@remotecontrol/shared";
+import type { GyroResponseMode } from "./steering-gyro.js";
 
 export type OledDimLevel = "stealth" | "low" | "medium";
+export type XboxRacingMapping = "modern" | "classic-nfs";
 
 export type JoystickControlKind =
   | "gamepad-button"
@@ -59,7 +61,12 @@ export interface JoystickSettings {
   analogPedals: boolean;
   steeringMaxAngle: number;
   steeringDeadzone: number;
+  /** Percentage (0..25) added past deadzone to eliminate in-game XInput stick slack. */
+  steeringAntiDeadzone: number;
+  steeringResponseMode: GyroResponseMode;
   steeringInvert: boolean;
+  /** Xbox steering wheel button preset: Modern (RT/LT gas-brake) vs Classic NFS (A/X gas-brake). */
+  xboxRacingMapping: XboxRacingMapping;
   /** Keyboard fallback mapping when ViGEmBus is not active on the host PC. */
   racingKeyProfile: "racing-arrows" | "racing-wasd";
   gamepadKeyProfile: GamepadKeyProfile;
@@ -83,9 +90,12 @@ export const DEFAULT_JOYSTICK_SETTINGS: JoystickSettings = {
   dimLevel: "low",
   haptics: true,
   analogPedals: true,
-  steeringMaxAngle: 55,
-  steeringDeadzone: 3,
+  steeringMaxAngle: 45,
+  steeringDeadzone: 2,
+  steeringAntiDeadzone: 10,
+  steeringResponseMode: "instant",
   steeringInvert: false,
+  xboxRacingMapping: "modern",
   racingKeyProfile: "racing-arrows",
   gamepadKeyProfile: "fps",
 };
@@ -225,6 +235,83 @@ export const CONTROL_CATALOG: readonly CatalogItem[] = [
 ];
 
 export const ALL_KEYBOARD_CODES: readonly string[] = KEY_CODES;
+
+export interface XboxBindingOption {
+  key: string;
+  label: string;
+  kind: "gamepad-trigger" | "gamepad-button";
+  trigger?: "lt" | "rt";
+  buttonMask?: number;
+}
+
+export const XBOX_BINDING_OPTIONS: readonly XboxBindingOption[] = [
+  { key: "rt", label: "RT", kind: "gamepad-trigger", trigger: "rt" },
+  { key: "lt", label: "LT", kind: "gamepad-trigger", trigger: "lt" },
+  { key: "a", label: "A", kind: "gamepad-button", buttonMask: GamepadButtonMask.A },
+  { key: "b", label: "B", kind: "gamepad-button", buttonMask: GamepadButtonMask.B },
+  { key: "x", label: "X", kind: "gamepad-button", buttonMask: GamepadButtonMask.X },
+  { key: "y", label: "Y", kind: "gamepad-button", buttonMask: GamepadButtonMask.Y },
+  { key: "lb", label: "LB", kind: "gamepad-button", buttonMask: GamepadButtonMask.LB },
+  { key: "rb", label: "RB", kind: "gamepad-button", buttonMask: GamepadButtonMask.RB },
+  { key: "l3", label: "L3", kind: "gamepad-button", buttonMask: GamepadButtonMask.LStick },
+  { key: "r3", label: "R3", kind: "gamepad-button", buttonMask: GamepadButtonMask.RStick },
+  { key: "back", label: "BACK", kind: "gamepad-button", buttonMask: GamepadButtonMask.Back },
+  { key: "start", label: "START", kind: "gamepad-button", buttonMask: GamepadButtonMask.Start },
+  { key: "guide", label: "XBOX", kind: "gamepad-button", buttonMask: GamepadButtonMask.Guide },
+];
+
+export function getControlXboxBindingKey(c: JoystickControlDef): string | null {
+  if (c.kind === "gamepad-trigger" && c.trigger) return c.trigger;
+  if (c.kind === "gamepad-button" && c.buttonMask) {
+    const found = XBOX_BINDING_OPTIONS.find((o) => o.kind === "gamepad-button" && o.buttonMask === c.buttonMask);
+    return found?.key ?? null;
+  }
+  return null;
+}
+
+export function formatControlBindingBadge(c: JoystickControlDef): string | null {
+  const key = getControlXboxBindingKey(c);
+  if (!key) return null;
+  const opt = XBOX_BINDING_OPTIONS.find((o) => o.key === key);
+  if (!opt) return null;
+  // Don't repeat the badge when the button's own label already equals its Xbox name (e.g. "A", "RT").
+  if (c.label.trim().toUpperCase() === opt.label.toUpperCase()) return null;
+  return opt.label;
+}
+
+export function applyControlXboxBinding(
+  c: JoystickControlDef,
+  bindingKey: string,
+): JoystickControlDef {
+  const opt = XBOX_BINDING_OPTIONS.find((o) => o.key === bindingKey);
+  if (!opt) return c;
+  if (opt.kind === "gamepad-trigger") {
+    const { buttonMask: _b, ...rest } = c;
+    return { ...rest, kind: "gamepad-trigger", trigger: opt.trigger };
+  }
+  const { trigger: _t, ...rest } = c;
+  return { ...rest, kind: "gamepad-button", buttonMask: opt.buttonMask };
+}
+
+/**
+ * Remaps Steering Wheel Gas / Brake / Handbrake / Nitro controls between:
+ * - "modern": RT=Gaz, LT=Fren, A=El Freni, X=Nitro (Forza, GTA, ETS2, NFS Heat/Unbound)
+ * - "classic-nfs": A=Gaz, X=Fren, LT=El Freni, RT=Nitro (NFS Most Wanted 2005 / Carbon PC)
+ */
+export function applyXboxRacingMapping(
+  controls: readonly JoystickControlDef[],
+  mapping: XboxRacingMapping,
+): JoystickControlDef[] {
+  const mapById: Record<string, string> =
+    mapping === "classic-nfs"
+      ? { gas: "a", brake: "x", handbrake: "lt", nitro: "rt" }
+      : { gas: "rt", brake: "lt", handbrake: "a", nitro: "x" };
+
+  return controls.map((c) => {
+    const targetKey = mapById[c.id];
+    return targetKey ? applyControlXboxBinding(c, targetKey) : { ...c };
+  });
+}
 
 export function formatKeyCodeLabel(code: string): string {
   if (code.startsWith("Key")) return code.slice(3);

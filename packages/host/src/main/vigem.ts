@@ -233,9 +233,11 @@ function sendIoctl(
   }
 }
 
-export function buildXusbSubmitReportBuffer(serialNo: number, report: XusbReportData): Uint8Array {
-  const buf = new Uint8Array(20);
-  const view = new DataView(buf.buffer);
+export function writeXusbSubmitReportBuffer(
+  view: DataView,
+  serialNo: number,
+  report: XusbReportData,
+): void {
   view.setUint32(0, 20, true); // Size
   view.setUint32(4, serialNo >>> 0, true); // SerialNo
   view.setUint16(8, report.wButtons & 0xffff, true);
@@ -245,6 +247,11 @@ export function buildXusbSubmitReportBuffer(serialNo: number, report: XusbReport
   view.setInt16(14, Math.max(-32768, Math.min(32767, Math.round(report.sThumbLY))), true);
   view.setInt16(16, Math.max(-32768, Math.min(32767, Math.round(report.sThumbRX))), true);
   view.setInt16(18, Math.max(-32768, Math.min(32767, Math.round(report.sThumbRY))), true);
+}
+
+export function buildXusbSubmitReportBuffer(serialNo: number, report: XusbReportData): Uint8Array {
+  const buf = new Uint8Array(20);
+  writeXusbSubmitReportBuffer(new DataView(buf.buffer), serialNo, report);
   return buf;
 }
 
@@ -258,6 +265,12 @@ export class DirectVigemClient {
   private reportEvent: NativeHandle = 0n;
   private lastError = 0;
   private lastWarnAt = 0;
+  // Pre-allocated hot-path buffers for zero-GC 60-200Hz XUSB report submission
+  private readonly reportBuf = new Uint8Array(20);
+  private readonly reportView = new DataView(this.reportBuf.buffer);
+  private readonly reportOverlapped = new Uint8Array(OVERLAPPED_SIZE);
+  private readonly reportOverlappedView = new DataView(this.reportOverlapped.buffer);
+  private readonly reportTransferred = new Uint32Array(1);
 
   private constructor(w32: Win32VigemBindings, busHandle: NativeHandle) {
     this.w32 = w32;
@@ -412,20 +425,26 @@ export class DirectVigemClient {
 
   updateXbox360(report: XusbReportData): boolean {
     if (isInvalidHandle(this.busHandle) || this.targetSerialNo <= 0) return false;
-    const buf = buildXusbSubmitReportBuffer(this.targetSerialNo, report);
+    writeXusbSubmitReportBuffer(this.reportView, this.targetSerialNo, report);
     if (!isInvalidHandle(this.reportEvent)) {
       this.w32.ResetEvent(this.reportEvent);
-      const overlapped = makeOverlapped(this.reportEvent);
-      const transferred = new Uint32Array(1);
+      this.reportOverlapped.fill(0);
+      const evVal = toHandleBigInt(this.reportEvent);
+      if (IS_64BIT) {
+        this.reportOverlappedView.setBigInt64(OVERLAPPED_HEVENT_OFFSET, evVal, true);
+      } else {
+        this.reportOverlappedView.setInt32(OVERLAPPED_HEVENT_OFFSET, Number(evVal), true);
+      }
+      this.reportTransferred[0] = 0;
       const immediate = this.w32.DeviceIoControl(
         this.busHandle,
         IOCTL_XUSB_SUBMIT_REPORT,
-        buf,
-        buf.byteLength,
+        this.reportBuf,
+        20,
         null,
         0,
-        transferred,
-        overlapped,
+        this.reportTransferred,
+        this.reportOverlapped,
       );
       if (immediate !== 0) {
         this.lastError = 0;
@@ -437,7 +456,13 @@ export class DirectVigemClient {
         this.warnReportFailure(err);
         return false;
       }
-      const ok = this.w32.GetOverlappedResult(this.busHandle, overlapped, transferred, 1) !== 0;
+      const ok =
+        this.w32.GetOverlappedResult(
+          this.busHandle,
+          this.reportOverlapped,
+          this.reportTransferred,
+          1,
+        ) !== 0;
       if (!ok) {
         const ovErr = this.w32.GetLastError();
         this.lastError = ovErr;
@@ -447,7 +472,7 @@ export class DirectVigemClient {
       }
       return ok;
     }
-    const res = sendIoctl(this.w32, this.busHandle, IOCTL_XUSB_SUBMIT_REPORT, buf);
+    const res = sendIoctl(this.w32, this.busHandle, IOCTL_XUSB_SUBMIT_REPORT, this.reportBuf);
     this.lastError = res.lastError;
     if (!res.ok) this.warnReportFailure(res.lastError);
     return res.ok;

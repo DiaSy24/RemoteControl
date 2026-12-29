@@ -19,12 +19,17 @@ import { escapeHtml, icon } from "../../shared/src/ui.js";
 import {
   ALL_KEYBOARD_CODES,
   CONTROL_CATALOG,
+  XBOX_BINDING_OPTIONS,
   addAllXboxControls,
   addControlToList,
+  applyControlXboxBinding,
+  applyXboxRacingMapping,
   clampPosition,
   createCustomProfile,
   deleteCustomProfile,
+  formatControlBindingBadge,
   formatKeyCodeLabel,
+  getControlXboxBindingKey,
   loadJoystickStore,
   removeControlFromList,
   resetBuiltinProfile,
@@ -34,9 +39,14 @@ import {
   type JoystickProfile,
   type JoystickStore,
   type OledDimLevel,
+  type XboxRacingMapping,
 } from "./joystick-layout.js";
 import { lockOrientation } from "./orientation.js";
-import { SteeringGyroController, type GyroStatus } from "./steering-gyro.js";
+import {
+  SteeringGyroController,
+  type GyroResponseMode,
+  type GyroStatus,
+} from "./steering-gyro.js";
 
 export interface JoystickModeCallbacks {
   sendInput: (ev: InputEvent, reliable?: boolean) => void;
@@ -98,6 +108,16 @@ export class PhoneJoystickMode {
   private lastGamepadSig = "";
   private lastDigitalStateSig = "";
   private lastZeroAxisSig = "";
+  private lastSentPad = { buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 };
+
+  // Cached wheel DOM elements & rAF handle for zero-layout-thrashing 60-120Hz visuals
+  private wheelVisualNodes: Array<{
+    el: HTMLElement;
+    ring: HTMLElement | null;
+    readout: HTMLElement | null;
+    fill: HTMLElement | null;
+  }> = [];
+  private wheelVisualRaf = 0;
 
   // Hardware & browser lifecycle
   private gyro: SteeringGyroController;
@@ -114,13 +134,16 @@ export class PhoneJoystickMode {
       {
         maxAngleDeg: this.store.settings.steeringMaxAngle,
         deadzoneDeg: this.store.settings.steeringDeadzone,
+        antiDeadzone: this.store.settings.steeringAntiDeadzone / 100,
+        responseMode: this.store.settings.steeringResponseMode,
         invert: this.store.settings.steeringInvert,
       },
       (sample) => {
         this.gyroSteeringAxis = sample.axis;
         this.gyroSteeringNorm = sample.norm;
-        this.updateWheelVisual();
+        // Send packet FIRST on the critical path before scheduling any DOM paint.
         this.flushGamepadState(false);
+        this.scheduleWheelVisual();
       },
       (status) => {
         this.gyroStatus = status;
@@ -251,6 +274,11 @@ export class PhoneJoystickMode {
 
     this.releaseAllVirtualInputs();
     this.gyro.stop();
+    if (this.wheelVisualRaf) {
+      cancelAnimationFrame(this.wheelVisualRaf);
+      this.wheelVisualRaf = 0;
+    }
+    this.wheelVisualNodes = [];
     void this.releaseWakeLock();
     this.applyOledThemeColor(false);
 
@@ -316,6 +344,8 @@ export class PhoneJoystickMode {
     this.gyro.updateConfig({
       maxAngleDeg: this.store.settings.steeringMaxAngle,
       deadzoneDeg: this.store.settings.steeringDeadzone,
+      antiDeadzone: this.store.settings.steeringAntiDeadzone / 100,
+      responseMode: this.store.settings.steeringResponseMode,
       invert: this.store.settings.steeringInvert,
     });
     this.gyro.start();
@@ -391,6 +421,7 @@ export class PhoneJoystickMode {
     this.lastGamepadSig = "";
     this.lastDigitalStateSig = "";
     this.lastZeroAxisSig = "";
+    this.lastSentPad = { buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 };
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 },
       true,
@@ -423,23 +454,57 @@ export class PhoneJoystickMode {
     const rx = this.rightStick.x;
     const ry = this.rightStick.y;
 
-    // Upgrade to reliable channel whenever steering/pedal crosses active/idle threshold
-    // or returns to exact neutral (0) so unreliable drops never leave analog steering drifting.
-    const digitalSig = `${lx < -4500 ? -1 : lx > 4500 ? 1 : 0}:${ly < -4500 ? -1 : ly > 4500 ? 1 : 0}:${lt > 25 ? 1 : 0}:${rt > 25 ? 1 : 0}:${buttons}`;
-    const digitalChanged = digitalSig !== this.lastDigitalStateSig;
-    this.lastDigitalStateSig = digitalSig;
+    const prev = this.lastSentPad;
+    const buttonsChanged = buttons !== prev.buttons;
+    const returnedToZero =
+      (lx === 0 && prev.lx !== 0) ||
+      (ly === 0 && prev.ly !== 0) ||
+      (rx === 0 && prev.rx !== 0) ||
+      (ry === 0 && prev.ry !== 0) ||
+      (lt === 0 && prev.lt !== 0) ||
+      (rt === 0 && prev.rt !== 0);
+
+    // In Xbox (ViGEm) mode keep analog steering strictly on the unordered zero-retransmit
+    // `moveCh` channel (upgrading only digital buttons & return-to-zero) to prevent
+    // SCTP reliable/unreliable cross-channel reordering jitter.
+    // In keyboard-mouse fallback mode also upgrade digital threshold crossings (±4500 / 25).
+    let mustReliable = reliable || buttonsChanged || returnedToZero;
+    if (this.hostBackend !== "vigem") {
+      const digitalSig = `${lx < -4500 ? -1 : lx > 4500 ? 1 : 0}:${ly < -4500 ? -1 : ly > 4500 ? 1 : 0}:${lt > 25 ? 1 : 0}:${rt > 25 ? 1 : 0}:${buttons}`;
+      const digitalChanged = digitalSig !== this.lastDigitalStateSig;
+      this.lastDigitalStateSig = digitalSig;
+      if (digitalChanged) mustReliable = true;
+    }
 
     const zeroAxisSig = `${lx === 0 ? 0 : 1}:${ly === 0 ? 0 : 1}:${rx === 0 ? 0 : 1}:${ry === 0 ? 0 : 1}:${lt === 0 ? 0 : 1}:${rt === 0 ? 0 : 1}`;
     const zeroTransition = zeroAxisSig !== this.lastZeroAxisSig;
     this.lastZeroAxisSig = zeroAxisSig;
 
     const sig = `${buttons}:${lx}:${ly}:${rx}:${ry}:${lt}:${rt}`;
-    if (!reliable && !digitalChanged && !zeroTransition && sig === this.lastGamepadSig) return;
+    if (!mustReliable && !zeroTransition) {
+      if (sig === this.lastGamepadSig) return;
+      // Suppress sub-0.08% micro-noise when stationary to avoid saturating Wi-Fi queues
+      const atExtreme =
+        Math.abs(lx) >= 32767 || Math.abs(ly) >= 32767 || lt === 255 || rt === 255;
+      if (
+        !atExtreme &&
+        lt === prev.lt &&
+        rt === prev.rt &&
+        Math.abs(lx - prev.lx) < 24 &&
+        Math.abs(ly - prev.ly) < 24 &&
+        Math.abs(rx - prev.rx) < 24 &&
+        Math.abs(ry - prev.ry) < 24
+      ) {
+        return;
+      }
+    }
+
     this.lastGamepadSig = sig;
+    this.lastSentPad = { buttons, lx, ly, rx, ry, lt, rt };
 
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons, lx, ly, rx, ry, lt, rt },
-      reliable || digitalChanged || zeroTransition,
+      mustReliable,
     );
   }
 
@@ -447,27 +512,39 @@ export class PhoneJoystickMode {
     return this.touchSteeringActive ? this.touchSteeringNorm : this.gyroSteeringNorm;
   }
 
+  private scheduleWheelVisual(): void {
+    if (this.wheelVisualRaf || this.wheelVisualNodes.length === 0) return;
+    this.wheelVisualRaf = requestAnimationFrame(() => {
+      this.wheelVisualRaf = 0;
+      this.updateWheelVisual();
+    });
+  }
+
   private updateWheelVisual(): void {
+    if (this.wheelVisualNodes.length === 0) return;
     const norm = this.effectiveSteeringNorm();
     const angleDeg = Math.round(norm * this.store.settings.steeringMaxAngle);
-    this.container.querySelectorAll<HTMLElement>(".joy-wheel").forEach((el) => {
-      const engaged = Math.abs(norm) > 0.04 || this.touchSteeringActive;
-      el.classList.toggle("pressed", engaged);
-      const ring = el.querySelector<HTMLElement>(".joy-wheel-ring");
-      if (ring) {
-        ring.style.transform = `rotate(${Math.round(norm * 90)}deg)`;
+    const engaged = Math.abs(norm) > 0.04 || this.touchSteeringActive;
+    const rotDeg = Math.round(norm * 90);
+    const degText = `${angleDeg > 0 ? "+" : ""}${angleDeg}°`;
+    const scaleX = Math.abs(norm);
+    const originX = norm >= 0 ? "0% 50%" : "100% 50%";
+    const barTransform =
+      norm >= 0 ? `scaleX(${scaleX.toFixed(3)})` : `translateX(-100%) scaleX(${scaleX.toFixed(3)})`;
+
+    for (const node of this.wheelVisualNodes) {
+      node.el.classList.toggle("pressed", engaged);
+      if (node.ring) {
+        node.ring.style.transform = `rotate(${rotDeg}deg)`;
       }
-      const readout = el.querySelector<HTMLElement>(".joy-wheel-deg");
-      if (readout) {
-        readout.textContent = `${angleDeg > 0 ? "+" : ""}${angleDeg}°`;
+      if (node.readout) {
+        node.readout.textContent = degText;
       }
-      const fill = el.querySelector<HTMLElement>(".joy-wheel-bar-fill");
-      if (fill) {
-        const pct = Math.abs(norm) * 50;
-        fill.style.width = `${pct}%`;
-        fill.style.left = norm >= 0 ? "50%" : `${50 - pct}%`;
+      if (node.fill) {
+        node.fill.style.transformOrigin = originX;
+        node.fill.style.transform = barTransform;
       }
-    });
+    }
   }
 
   private updateGyroStatusUi(): void {
@@ -559,6 +636,19 @@ export class PhoneJoystickMode {
       ${this.settingsOpen ? this.renderSettingsDrawerHtml() : ""}
     `;
 
+    if (this.wheelVisualRaf) {
+      cancelAnimationFrame(this.wheelVisualRaf);
+      this.wheelVisualRaf = 0;
+    }
+    this.wheelVisualNodes = [...this.container.querySelectorAll<HTMLElement>(".joy-wheel")].map(
+      (el) => ({
+        el,
+        ring: el.querySelector<HTMLElement>(".joy-wheel-ring"),
+        readout: el.querySelector<HTMLElement>(".joy-wheel-deg"),
+        fill: el.querySelector<HTMLElement>(".joy-wheel-bar-fill"),
+      }),
+    );
+
     this.bindTopBar();
     this.bindControls();
     if (this.editMode) this.bindEditBar(selected);
@@ -614,12 +704,16 @@ export class PhoneJoystickMode {
         </div>`;
     }
 
-    if (c.kind === "gamepad-trigger" && c.shape === "pedal") {
+    const bindBadge = formatControlBindingBadge(c);
+    const bindTagHtml = bindBadge ? `<em class="joy-bind-tag">${escapeHtml(bindBadge)}</em>` : "";
+
+    if (c.shape === "pedal" && (c.kind === "gamepad-trigger" || c.kind === "gamepad-button")) {
       return `
         <div class="joy-ctrl joy-pedal accent-${accent} ${editCls} ${selectedCls}" data-ctrl-id="${escapeHtml(c.id)}" style="${style}">
           <div class="joy-pedal-fill"></div>
           <span class="joy-pedal-label">${escapeHtml(c.label)}</span>
-          <span class="joy-pedal-pct">0%</span>
+          ${bindTagHtml}
+          <span class="joy-pedal-pct">${c.kind === "gamepad-trigger" ? "0%" : "—"}</span>
           ${delBadge}
         </div>`;
     }
@@ -627,6 +721,7 @@ export class PhoneJoystickMode {
     return `
       <div class="joy-ctrl joy-btn shape-${c.shape} accent-${accent} ${editCls} ${selectedCls}" data-ctrl-id="${escapeHtml(c.id)}" style="${style}">
         <span>${escapeHtml(c.label)}</span>
+        ${bindTagHtml}
         ${delBadge}
       </div>`;
   }
@@ -656,6 +751,16 @@ export class PhoneJoystickMode {
           selected
             ? `<div class="joy-sel-tools">
                 <span class="joy-sel-name">${escapeHtml(selected.label)}</span>
+                ${(() => {
+                  const bindKey = getControlXboxBindingKey(selected);
+                  if (!bindKey) return "";
+                  return `<select id="joy-sel-bind" class="joy-sel-bind" aria-label="Xbox tuş ataması" title="Xbox Tuşu">
+                    ${XBOX_BINDING_OPTIONS.map(
+                      (opt) =>
+                        `<option value="${opt.key}" ${opt.key === bindKey ? "selected" : ""}>${opt.label}</option>`,
+                    ).join("")}
+                  </select>`;
+                })()}
                 <button class="joy-eb-btn" id="joy-size-dec" title="Küçült">−</button>
                 <button class="joy-eb-btn" id="joy-size-inc" title="Büyüt">+</button>
                 <button class="joy-eb-btn danger" id="joy-sel-del" title="Sil">✕</button>
@@ -751,6 +856,25 @@ export class PhoneJoystickMode {
         </div>
 
         <div class="joy-set-group">
+          <label>Jiroskop Tepki Hızı (Gecikme Optimizasyonu)</label>
+          <div class="joy-seg">
+            ${(
+              [
+                ["instant", "Anlık (0ms)"],
+                ["balanced", "Dengeli"],
+                ["smooth", "Yumuşak"],
+              ] as const
+            )
+              .map(
+                ([rm, lbl]) =>
+                  `<button data-respmode="${rm}" class="${s.steeringResponseMode === rm ? "active" : ""}">${lbl}</button>`,
+              )
+              .join("")}
+          </div>
+          <small class="joy-backend-note">Anlık mod: adaptif One-Euro filtresi + 18ms hız öngörüsü ile minimum gecikme.</small>
+        </div>
+
+        <div class="joy-set-group">
           <label>Direksiyon Maksimum Dönüş Açısı: <strong>${s.steeringMaxAngle}°</strong></label>
           <input id="joy-set-maxangle" type="range" min="25" max="90" step="5" value="${s.steeringMaxAngle}" />
         </div>
@@ -758,6 +882,30 @@ export class PhoneJoystickMode {
         <div class="joy-set-group">
           <label>Direksiyon Ölü Bölge: <strong>${s.steeringDeadzone}°</strong></label>
           <input id="joy-set-deadzone" type="range" min="0" max="12" step="1" value="${s.steeringDeadzone}" />
+        </div>
+
+        <div class="joy-set-group">
+          <label>Oyun Ölü Bölge Telafisi (Anti-Deadzone): <strong>%${s.steeringAntiDeadzone}</strong></label>
+          <input id="joy-set-antideadzone" type="range" min="0" max="25" step="1" value="${s.steeringAntiDeadzone}" />
+          <small class="joy-backend-note">Oyunların %10–20'lik analog boşluğunu atlayıp ilk derecede tepki verir (NFS MW için %10 önerilir).</small>
+        </div>
+
+        <div class="joy-set-group">
+          <label>Xbox Direksiyon Tuş Düzeni (Gaz / Fren / Nitro)</label>
+          <div class="joy-seg">
+            ${(
+              [
+                ["modern", "Modern (RT/LT Gaz)"],
+                ["classic-nfs", "Klasik NFS (A/X Gaz)"],
+              ] as const
+            )
+              .map(
+                ([xm, lbl]) =>
+                  `<button data-xboxmap="${xm}" class="${s.xboxRacingMapping === xm ? "active" : ""}">${lbl}</button>`,
+              )
+              .join("")}
+          </div>
+          <small class="joy-backend-note">Modern: RT Gaz, LT Fren, A El Freni, X Nitro · Klasik NFS: A Gaz, X Fren, LT El Freni, RT Nitro. Tekil tuşları Düzenle'den değiştirebilirsiniz.</small>
         </div>
 
         <label class="joy-set-row">
@@ -917,6 +1065,19 @@ export class PhoneJoystickMode {
     }
 
     if (selected) {
+      const selBind = this.container.querySelector<HTMLSelectElement>("#joy-sel-bind");
+      if (selBind) {
+        selBind.onchange = () => {
+          const nextKey = selBind.value;
+          this.mutateActiveProfile((p) => ({
+            ...p,
+            controls: p.controls.map((c) =>
+              c.id === selected.id ? applyControlXboxBinding(c, nextKey) : c,
+            ),
+          }));
+          this.render();
+        };
+      }
       this.container.querySelector<HTMLButtonElement>("#joy-size-dec")!.onclick = () => {
         this.mutateActiveProfile((p) => ({
           ...p,
@@ -1015,6 +1176,15 @@ export class PhoneJoystickMode {
         this.render();
       };
     });
+    this.container.querySelectorAll<HTMLButtonElement>("[data-respmode]").forEach((btn) => {
+      btn.onclick = () => {
+        const rm = btn.dataset.respmode as GyroResponseMode;
+        this.store.settings.steeringResponseMode = rm;
+        this.gyro.updateConfig({ responseMode: rm });
+        saveJoystickStore(this.store);
+        this.render();
+      };
+    });
     this.container.querySelector<HTMLInputElement>("#joy-set-maxangle")!.oninput = (e) => {
       this.store.settings.steeringMaxAngle = Number((e.target as HTMLInputElement).value);
       this.gyro.updateConfig({ maxAngleDeg: this.store.settings.steeringMaxAngle });
@@ -1029,6 +1199,26 @@ export class PhoneJoystickMode {
       const strong = (e.target as HTMLInputElement).previousElementSibling?.querySelector("strong");
       if (strong) strong.textContent = `${this.store.settings.steeringDeadzone}°`;
     };
+    this.container.querySelector<HTMLInputElement>("#joy-set-antideadzone")!.oninput = (e) => {
+      this.store.settings.steeringAntiDeadzone = Number((e.target as HTMLInputElement).value);
+      this.gyro.updateConfig({ antiDeadzone: this.store.settings.steeringAntiDeadzone / 100 });
+      saveJoystickStore(this.store);
+      const strong = (e.target as HTMLInputElement).previousElementSibling?.querySelector("strong");
+      if (strong) strong.textContent = `%${this.store.settings.steeringAntiDeadzone}`;
+    };
+    this.container.querySelectorAll<HTMLButtonElement>("[data-xboxmap]").forEach((btn) => {
+      btn.onclick = () => {
+        const xm = btn.dataset.xboxmap as XboxRacingMapping;
+        this.store.settings.xboxRacingMapping = xm;
+        this.mutateActiveProfile((p) => ({
+          ...p,
+          controls: applyXboxRacingMapping(p.controls, xm),
+        }));
+        saveJoystickStore(this.store);
+        this.releaseAllVirtualInputs();
+        this.render();
+      };
+    });
     this.container.querySelector<HTMLInputElement>("#joy-set-steering-on")!.onchange = (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       this.mutateActiveProfile((p) => ({ ...p, steeringEnabled: checked }));
@@ -1097,7 +1287,7 @@ export class PhoneJoystickMode {
         this.bindDpad(el);
       } else if (def.kind === "steering-wheel") {
         this.bindTouchWheel(el);
-      } else if (def.kind === "gamepad-trigger" && def.shape === "pedal") {
+      } else if (def.shape === "pedal" && (def.kind === "gamepad-trigger" || def.kind === "gamepad-button")) {
         this.bindPedal(el, def);
       } else {
         this.bindButton(el, def);
@@ -1229,16 +1419,48 @@ export class PhoneJoystickMode {
   }
 
   private bindPedal(el: HTMLElement, def: JoystickControlDef): void {
-    const side = def.trigger ?? "rt";
     const fillEl = el.querySelector<HTMLElement>(".joy-pedal-fill");
     const pctEl = el.querySelector<HTMLElement>(".joy-pedal-pct");
     let activePointerId: number | null = null;
+
+    if (def.kind === "gamepad-button" && def.buttonMask) {
+      const mask = def.buttonMask;
+      el.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        el.setPointerCapture(e.pointerId);
+        activePointerId = e.pointerId;
+        this.heldButtonPointers.set(e.pointerId, { controlId: def.id, mask });
+        this.flushGamepadState(true);
+        el.classList.add("pressed");
+        if (fillEl) fillEl.style.height = "100%";
+        if (pctEl) pctEl.textContent = "100%";
+        this.haptic(10);
+      });
+
+      const releaseBtn = (e: PointerEvent) => {
+        if (e.pointerId !== activePointerId) return;
+        e.preventDefault();
+        this.heldButtonPointers.delete(e.pointerId);
+        activePointerId = null;
+        this.flushGamepadState(true);
+        el.classList.remove("pressed");
+        if (fillEl) fillEl.style.height = "0%";
+        if (pctEl) pctEl.textContent = "—";
+      };
+
+      el.addEventListener("pointerup", releaseBtn);
+      el.addEventListener("pointercancel", releaseBtn);
+      return;
+    }
+
+    const side = def.trigger ?? "rt";
 
     const updatePedal = (clientY: number, reliable: boolean) => {
       let ratio = 1;
       if (this.store.settings.analogPedals) {
         const rect = el.getBoundingClientRect();
-        // Bottom = 20% minimum gentle press, top = 100% full throttle
+        // Bottom = 15% minimum gentle press, top = 100% full throttle
         const raw = 1 - (clientY - rect.top) / Math.max(1, rect.height);
         ratio = Math.max(0.15, Math.min(1, raw));
       }
@@ -1246,9 +1468,10 @@ export class PhoneJoystickMode {
       if (activePointerId !== null) {
         this.heldTriggerValues.set(activePointerId, { controlId: def.id, side, value });
       }
+      // Flush network packet BEFORE DOM style writes for minimum input latency.
+      this.flushGamepadState(reliable);
       if (fillEl) fillEl.style.height = `${Math.round(ratio * 100)}%`;
       if (pctEl) pctEl.textContent = `${Math.round(ratio * 100)}%`;
-      this.flushGamepadState(reliable);
     };
 
     el.addEventListener("pointerdown", (e) => {
@@ -1256,9 +1479,9 @@ export class PhoneJoystickMode {
       e.stopPropagation();
       el.setPointerCapture(e.pointerId);
       activePointerId = e.pointerId;
+      updatePedal(e.clientY, true);
       el.classList.add("pressed");
       this.haptic(10);
-      updatePedal(e.clientY, true);
     });
 
     el.addEventListener("pointermove", (e) => {
@@ -1272,10 +1495,10 @@ export class PhoneJoystickMode {
       e.preventDefault();
       this.heldTriggerValues.delete(e.pointerId);
       activePointerId = null;
+      this.flushGamepadState(true);
       el.classList.remove("pressed");
       if (fillEl) fillEl.style.height = "0%";
       if (pctEl) pctEl.textContent = "0%";
-      this.flushGamepadState(true);
     };
 
     el.addEventListener("pointerup", release);
@@ -1295,9 +1518,6 @@ export class PhoneJoystickMode {
       const dist = Math.hypot(dx, dy);
       const clampedX = dist > maxR ? (dx / dist) * maxR : dx;
       const clampedY = dist > maxR ? (dy / dist) * maxR : dy;
-      if (knob) {
-        knob.style.transform = `translate(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px)`;
-      }
       const normX = Math.max(-1, Math.min(1, clampedX / maxR));
       const normY = Math.max(-1, Math.min(1, clampedY / maxR));
       const next: StickState = {
@@ -1307,6 +1527,9 @@ export class PhoneJoystickMode {
       if (side === "left") this.leftStick = next;
       else this.rightStick = next;
       this.flushGamepadState(false);
+      if (knob) {
+        knob.style.transform = `translate(${clampedX.toFixed(1)}px, ${clampedY.toFixed(1)}px)`;
+      }
     };
 
     el.addEventListener("pointerdown", (e) => {
@@ -1410,8 +1633,8 @@ export class PhoneJoystickMode {
       const rect = el.getBoundingClientRect();
       const nx = (clientX - (rect.left + rect.width / 2)) / (rect.width / 2);
       this.touchSteeringNorm = Math.max(-1, Math.min(1, nx));
-      this.updateWheelVisual();
       this.flushGamepadState(false);
+      this.scheduleWheelVisual();
     };
 
     el.addEventListener("pointerdown", (e) => {

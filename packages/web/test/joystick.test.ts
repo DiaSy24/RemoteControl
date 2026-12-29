@@ -4,17 +4,23 @@ import { GamepadButtonMask } from "@remotecontrol/shared";
 import {
   BUILTIN_PROFILES,
   FULL_XBOX_CONTROLS,
+  STEERING_WHEEL_CONTROLS,
   addAllXboxControls,
   addControlToList,
+  applyControlXboxBinding,
+  applyXboxRacingMapping,
   clampPosition,
   createCustomProfile,
   createDefaultStore,
   deleteCustomProfile,
+  formatControlBindingBadge,
+  getControlXboxBindingKey,
   removeControlFromList,
   resizeControl,
 } from "../src/joystick-layout.ts";
 import {
   DEFAULT_STEERING_CONFIG,
+  OneEuroSteeringFilter,
   computeRawSteeringDeg,
   computeSteeringAngle,
   mapSteeringToAxis,
@@ -44,8 +50,8 @@ test("steering gyro calibration offset, invert, deadzone, and axis clamping", ()
   assert.ok(Math.abs(inverted - -30) < 0.01);
 
   // Inside deadzone -> exact 0
-  assert.deepEqual(mapSteeringToAxis(2.5, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
-  assert.deepEqual(mapSteeringToAxis(-3, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
+  assert.deepEqual(mapSteeringToAxis(1.8, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
+  assert.deepEqual(mapSteeringToAxis(-2, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
 
   // Beyond maxAngleDeg -> clamped to full ±32767
   const fullRight = mapSteeringToAxis(85, DEFAULT_STEERING_CONFIG);
@@ -56,9 +62,55 @@ test("steering gyro calibration offset, invert, deadzone, and axis clamping", ()
   assert.equal(fullLeft.norm, -1);
   assert.equal(fullLeft.axis, -32767);
 
-  // Mid angle -> monotonic partial deflection
-  const half = mapSteeringToAxis(29, { maxAngleDeg: 55, deadzoneDeg: 3, linearity: 1 });
+  // Mid angle without anti-deadzone -> monotonic partial deflection
+  const half = mapSteeringToAxis(29, { maxAngleDeg: 55, deadzoneDeg: 3, linearity: 1, antiDeadzone: 0 });
   assert.ok(half.norm > 0.45 && half.norm < 0.55);
+
+  // Anti-deadzone lifts small tilts past game XInput deadzone immediately
+  const justPastDz = mapSteeringToAxis(3, { maxAngleDeg: 45, deadzoneDeg: 2, linearity: 1, antiDeadzone: 0.12 });
+  assert.ok(justPastDz.norm >= 0.12 && justPastDz.norm < 0.18);
+});
+
+test("OneEuroSteeringFilter responds rapidly to fast turns with bounded prediction", () => {
+  const f = new OneEuroSteeringFilter();
+  f.filter(0, 0, "instant", 2);
+  // Rapid 30° steering turn over 33ms (2 frames at 60Hz)
+  const step1 = f.filter(15, 16.6, "instant", 2);
+  const step2 = f.filter(30, 33.3, "instant", 2);
+  // Must track aggressively (far faster than legacy 0.35 EMA which only reached ~14.7° at step2)
+  assert.ok(step1 > 8, `expected fast response on step1, got ${step1}`);
+  assert.ok(step2 > 24, `expected near-instant tracking on step2, got ${step2}`);
+  // Bounded clamping: never exceeds ±90°
+  assert.ok(step2 <= 36, `prediction lead must stay tightly bounded, got ${step2}`);
+});
+
+test("applyXboxRacingMapping switches between Modern (RT/LT) and Classic NFS (A/X) and supports per-control rebinding", () => {
+  const classic = applyXboxRacingMapping(STEERING_WHEEL_CONTROLS, "classic-nfs");
+  const gasC = classic.find((c) => c.id === "gas")!;
+  const brakeC = classic.find((c) => c.id === "brake")!;
+  const hbC = classic.find((c) => c.id === "handbrake")!;
+  const nitroC = classic.find((c) => c.id === "nitro")!;
+
+  assert.equal(getControlXboxBindingKey(gasC), "a");
+  assert.equal(gasC.kind, "gamepad-button");
+  assert.equal(gasC.shape, "pedal");
+  assert.equal(formatControlBindingBadge(gasC), "A");
+
+  assert.equal(getControlXboxBindingKey(brakeC), "x");
+  assert.equal(getControlXboxBindingKey(hbC), "lt");
+  assert.equal(getControlXboxBindingKey(nitroC), "rt");
+
+  const modern = applyXboxRacingMapping(classic, "modern");
+  assert.equal(getControlXboxBindingKey(modern.find((c) => c.id === "gas")!), "rt");
+  assert.equal(getControlXboxBindingKey(modern.find((c) => c.id === "brake")!), "lt");
+  assert.equal(getControlXboxBindingKey(modern.find((c) => c.id === "handbrake")!), "a");
+  assert.equal(getControlXboxBindingKey(modern.find((c) => c.id === "nitro")!), "x");
+
+  // Single-control rebinding (e.g. rebind Nitro to B)
+  const rebound = applyControlXboxBinding(nitroC, "b");
+  assert.equal(getControlXboxBindingKey(rebound), "b");
+  assert.equal(rebound.kind, "gamepad-button");
+  assert.equal(rebound.buttonMask, GamepadButtonMask.B);
 });
 
 test("joystick layout addAllXboxControls adds missing Xbox buttons without duplicating existing ones", () => {
