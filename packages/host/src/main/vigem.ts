@@ -59,6 +59,9 @@ const FILE_FLAG_OVERLAPPED = 0x40000000;
 const FILE_FLAG_NO_BUFFERING = 0x20000000;
 const FILE_FLAG_WRITE_THROUGH = 0x80000000;
 const ERROR_INVALID_PARAMETER = 87;
+const ERROR_IO_PENDING = 997;
+
+export type NativeHandle = bigint | number;
 
 const IS_64BIT = process.arch === "x64" || process.arch === "arm64";
 const SP_DEV_IFACE_DATA_SIZE = IS_64BIT ? 32 : 28;
@@ -72,23 +75,23 @@ interface Win32VigemBindings {
     enumerator: null,
     hwndParent: null,
     flags: number,
-  ) => bigint;
+  ) => NativeHandle;
   SetupDiEnumDeviceInterfaces: (
-    devInfoSet: bigint,
+    devInfoSet: NativeHandle,
     devInfoData: null,
     guid: Uint8Array,
     memberIndex: number,
     deviceInterfaceData: Uint8Array,
   ) => number;
   SetupDiGetDeviceInterfaceDetailW: (
-    devInfoSet: bigint,
+    devInfoSet: NativeHandle,
     deviceInterfaceData: Uint8Array,
     detailData: Uint8Array | null,
     detailDataSize: number,
     requiredSize: Uint32Array,
     devInfoData: null,
   ) => number;
-  SetupDiDestroyDeviceInfoList: (devInfoSet: bigint) => number;
+  SetupDiDestroyDeviceInfoList: (devInfoSet: NativeHandle) => number;
   CreateFileW: (
     fileName: Uint16Array,
     desiredAccess: number,
@@ -97,15 +100,15 @@ interface Win32VigemBindings {
     creationDisposition: number,
     flagsAndAttributes: number,
     templateFile: null,
-  ) => bigint;
+  ) => NativeHandle;
   CreateEventW: (
     securityAttributes: null,
     manualReset: number,
     initialState: number,
     name: null,
-  ) => bigint;
+  ) => NativeHandle;
   DeviceIoControl: (
-    device: bigint,
+    device: NativeHandle,
     ioControlCode: number,
     inBuffer: Uint8Array | null,
     inBufferSize: number,
@@ -115,12 +118,12 @@ interface Win32VigemBindings {
     overlapped: Uint8Array | null,
   ) => number;
   GetOverlappedResult: (
-    file: bigint,
+    file: NativeHandle,
     overlapped: Uint8Array,
     bytesTransferred: Uint32Array,
     wait: number,
   ) => number;
-  CloseHandle: (handle: bigint) => number;
+  CloseHandle: (handle: NativeHandle) => number;
   GetLastError: () => number;
 }
 
@@ -166,24 +169,31 @@ function loadWin32Bindings(): Win32VigemBindings | null {
   return cachedWin32;
 }
 
-function isInvalidHandle(h: bigint): boolean {
-  return h === 0n || h === -1n;
+function toHandleBigInt(h: NativeHandle | null | undefined): bigint {
+  if (h === null || h === undefined) return 0n;
+  return typeof h === "bigint" ? h : BigInt(Math.trunc(h));
 }
 
-function makeOverlapped(hEvent: bigint): Uint8Array {
+export function isInvalidHandle(h: NativeHandle | null | undefined): boolean {
+  const v = toHandleBigInt(h);
+  return v === 0n || v === -1n || v === 0xffffffffffffffffn;
+}
+
+export function makeOverlapped(hEvent: NativeHandle): Uint8Array {
   const buf = new Uint8Array(OVERLAPPED_SIZE);
   const view = new DataView(buf.buffer);
+  const val = toHandleBigInt(hEvent);
   if (IS_64BIT) {
-    view.setBigInt64(OVERLAPPED_HEVENT_OFFSET, hEvent, true);
+    view.setBigInt64(OVERLAPPED_HEVENT_OFFSET, val, true);
   } else {
-    view.setInt32(OVERLAPPED_HEVENT_OFFSET, Number(hEvent), true);
+    view.setInt32(OVERLAPPED_HEVENT_OFFSET, Number(val), true);
   }
   return buf;
 }
 
 function sendIoctl(
   w32: Win32VigemBindings,
-  busHandle: bigint,
+  busHandle: NativeHandle,
   ioctlCode: number,
   inBuf: Uint8Array,
 ): { ok: boolean; lastError: number } {
@@ -192,7 +202,7 @@ function sendIoctl(
   try {
     const overlapped = makeOverlapped(hEvent);
     const transferred = new Uint32Array(1);
-    w32.DeviceIoControl(
+    const immediate = w32.DeviceIoControl(
       busHandle,
       ioctlCode,
       inBuf,
@@ -202,6 +212,9 @@ function sendIoctl(
       transferred,
       overlapped,
     );
+    if (immediate !== 0) return { ok: true, lastError: 0 };
+    const err = w32.GetLastError();
+    if (err !== ERROR_IO_PENDING) return { ok: false, lastError: err };
     const res = w32.GetOverlappedResult(busHandle, overlapped, transferred, 1);
     return { ok: res !== 0, lastError: res !== 0 ? 0 : w32.GetLastError() };
   } finally {
@@ -229,97 +242,102 @@ export function buildXusbSubmitReportBuffer(serialNo: number, report: XusbReport
  */
 export class DirectVigemClient {
   private readonly w32: Win32VigemBindings;
-  private busHandle: bigint;
+  private busHandle: NativeHandle;
   private targetSerialNo = 0;
-  private reportEvent: bigint = 0n;
+  private reportEvent: NativeHandle = 0n;
 
-  private constructor(w32: Win32VigemBindings, busHandle: bigint) {
+  private constructor(w32: Win32VigemBindings, busHandle: NativeHandle) {
     this.w32 = w32;
     this.busHandle = busHandle;
     this.reportEvent = w32.CreateEventW(null, 0, 0, null);
   }
 
   static connect(): DirectVigemClient | null {
-    const w32 = loadWin32Bindings();
-    if (!w32) return null;
-
-    const devInfoSet = w32.SetupDiGetClassDevsW(
-      GUID_DEVINTERFACE_BUSENUM_VIGEM,
-      null,
-      null,
-      DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-    );
-    if (isInvalidHandle(devInfoSet)) return null;
-
     try {
-      const ifaceData = new Uint8Array(SP_DEV_IFACE_DATA_SIZE);
-      const ifaceView = new DataView(ifaceData.buffer);
+      const w32 = loadWin32Bindings();
+      if (!w32) return null;
 
-      for (let idx = 0; idx < 16; idx++) {
-        ifaceData.fill(0);
-        ifaceView.setUint32(0, SP_DEV_IFACE_DATA_SIZE, true);
+      const devInfoSet = w32.SetupDiGetClassDevsW(
+        GUID_DEVINTERFACE_BUSENUM_VIGEM,
+        null,
+        null,
+        DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+      );
+      if (isInvalidHandle(devInfoSet)) return null;
 
-        const enumerated = w32.SetupDiEnumDeviceInterfaces(
-          devInfoSet,
-          null,
-          GUID_DEVINTERFACE_BUSENUM_VIGEM,
-          idx,
-          ifaceData,
-        );
-        if (!enumerated) break;
+      try {
+        const ifaceData = new Uint8Array(SP_DEV_IFACE_DATA_SIZE);
+        const ifaceView = new DataView(ifaceData.buffer);
 
-        const requiredSize = new Uint32Array(1);
-        w32.SetupDiGetDeviceInterfaceDetailW(devInfoSet, ifaceData, null, 0, requiredSize, null);
-        const detailBytes = requiredSize[0];
-        if (detailBytes <= 4 || detailBytes > 16384) continue;
+        for (let idx = 0; idx < 16; idx++) {
+          ifaceData.fill(0);
+          ifaceView.setUint32(0, SP_DEV_IFACE_DATA_SIZE, true);
 
-        const detailBuf = new Uint8Array(detailBytes);
-        new DataView(detailBuf.buffer).setUint32(0, SP_DEV_IFACE_DETAIL_CBSIZE, true);
+          const enumerated = w32.SetupDiEnumDeviceInterfaces(
+            devInfoSet,
+            null,
+            GUID_DEVINTERFACE_BUSENUM_VIGEM,
+            idx,
+            ifaceData,
+          );
+          if (!enumerated) break;
 
-        const gotDetail = w32.SetupDiGetDeviceInterfaceDetailW(
-          devInfoSet,
-          ifaceData,
-          detailBuf,
-          detailBytes,
-          requiredSize,
-          null,
-        );
-        if (!gotDetail) continue;
+          const requiredSize = new Uint32Array(1);
+          w32.SetupDiGetDeviceInterfaceDetailW(devInfoSet, ifaceData, null, 0, requiredSize, null);
+          const detailBytes = requiredSize[0];
+          if (detailBytes <= 4 || detailBytes > 16384) continue;
 
-        // DevicePath UTF-16LE starts at byte offset 4
-        const pathChars = Math.floor((detailBytes - 4) / 2);
-        const pathWide = new Uint16Array(pathChars);
-        const dv = new DataView(detailBuf.buffer, 4, pathChars * 2);
-        for (let i = 0; i < pathChars; i++) pathWide[i] = dv.getUint16(i * 2, true);
+          const detailBuf = new Uint8Array(detailBytes);
+          new DataView(detailBuf.buffer).setUint32(0, SP_DEV_IFACE_DETAIL_CBSIZE, true);
 
-        const handle = w32.CreateFileW(
-          pathWide,
-          (GENERIC_READ | GENERIC_WRITE) >>> 0,
-          FILE_SHARE_READ | FILE_SHARE_WRITE,
-          null,
-          OPEN_EXISTING,
-          (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED) >>> 0,
-          null,
-        );
-        if (isInvalidHandle(handle)) continue;
+          const gotDetail = w32.SetupDiGetDeviceInterfaceDetailW(
+            devInfoSet,
+            ifaceData,
+            detailBuf,
+            detailBytes,
+            requiredSize,
+            null,
+          );
+          if (!gotDetail) continue;
 
-        // Verify ViGEmBus common protocol version
-        const verBuf = new Uint8Array(8);
-        const verView = new DataView(verBuf.buffer);
-        verView.setUint32(0, 8, true);
-        verView.setUint32(4, VIGEM_COMMON_VERSION, true);
+          // DevicePath UTF-16LE starts at byte offset 4
+          const pathChars = Math.floor((detailBytes - 4) / 2);
+          const pathWide = new Uint16Array(pathChars);
+          const dv = new DataView(detailBuf.buffer, 4, pathChars * 2);
+          for (let i = 0; i < pathChars; i++) pathWide[i] = dv.getUint16(i * 2, true);
 
-        const verCheck = sendIoctl(w32, handle, IOCTL_VIGEM_CHECK_VERSION, verBuf);
-        if (verCheck.ok) {
-          return new DirectVigemClient(w32, handle);
+          const handle = w32.CreateFileW(
+            pathWide,
+            (GENERIC_READ | GENERIC_WRITE) >>> 0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null,
+            OPEN_EXISTING,
+            (FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OVERLAPPED) >>> 0,
+            null,
+          );
+          if (isInvalidHandle(handle)) continue;
+
+          // Verify ViGEmBus common protocol version
+          const verBuf = new Uint8Array(8);
+          const verView = new DataView(verBuf.buffer);
+          verView.setUint32(0, 8, true);
+          verView.setUint32(4, VIGEM_COMMON_VERSION, true);
+
+          const verCheck = sendIoctl(w32, handle, IOCTL_VIGEM_CHECK_VERSION, verBuf);
+          if (verCheck.ok) {
+            return new DirectVigemClient(w32, handle);
+          }
+          w32.CloseHandle(handle);
         }
-        w32.CloseHandle(handle);
+      } finally {
+        w32.SetupDiDestroyDeviceInfoList(devInfoSet);
       }
-    } finally {
-      w32.SetupDiDestroyDeviceInfoList(devInfoSet);
-    }
 
-    return null;
+      return null;
+    } catch (err) {
+      console.warn("[remotecontrol] ViGEmBus connect failed:", err);
+      return null;
+    }
   }
 
   ensureXbox360Target(): boolean {
@@ -365,7 +383,7 @@ export class DirectVigemClient {
     if (!isInvalidHandle(this.reportEvent)) {
       const overlapped = makeOverlapped(this.reportEvent);
       const transferred = new Uint32Array(1);
-      this.w32.DeviceIoControl(
+      const immediate = this.w32.DeviceIoControl(
         this.busHandle,
         IOCTL_XUSB_SUBMIT_REPORT,
         buf,
@@ -375,6 +393,8 @@ export class DirectVigemClient {
         transferred,
         overlapped,
       );
+      if (immediate !== 0) return true;
+      if (this.w32.GetLastError() !== ERROR_IO_PENDING) return false;
       return this.w32.GetOverlappedResult(this.busHandle, overlapped, transferred, 1) !== 0;
     }
     return sendIoctl(this.w32, this.busHandle, IOCTL_XUSB_SUBMIT_REPORT, buf).ok;

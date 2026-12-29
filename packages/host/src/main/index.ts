@@ -1066,15 +1066,6 @@ async function bootstrap(): Promise<void> {
     console.warn("[remotecontrol] startup elevation skipped/cancelled:", res.error);
   }
 
-  try {
-    instanceFocusServer = await startInstanceFocusServer(app.getPath("userData"), () => {
-      if (process.platform === "win32") allowAnyForeground();
-      openDashboardWindow();
-    });
-  } catch (err) {
-    console.warn("[remotecontrol] instance focus server failed:", err);
-  }
-
   inputInjector = new InputInjector(() => effectiveScreenId(loadConfig().activeScreenId));
   gamepadInjector = new GamepadInjector();
   clipboardSync = new ClipboardSync((text, originId) => {
@@ -1116,6 +1107,16 @@ async function bootstrap(): Promise<void> {
 
   setupDisplayMediaHandler();
   registerIpc();
+
+  try {
+    instanceFocusServer = await startInstanceFocusServer(app.getPath("userData"), () => {
+      if (process.platform === "win32") allowAnyForeground();
+      openDashboardWindow();
+    });
+  } catch (err) {
+    console.warn("[remotecontrol] instance focus server failed:", err);
+  }
+
   createCaptureWindow();
 
   tray = new AppTray({
@@ -1171,7 +1172,9 @@ async function bootstrap(): Promise<void> {
   }
 }
 
-void bootstrap();
+void bootstrap().catch((err) => {
+  console.error("[remotecontrol] fatal bootstrap error:", err);
+});
 
 app.on("before-quit", () => {
   isQuitting = true;

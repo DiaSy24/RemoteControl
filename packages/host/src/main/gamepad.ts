@@ -158,26 +158,30 @@ export class GamepadInjector {
   }
 
   private initVigem(): void {
-    // 1. Prefer direct Win32 DeviceIoControl client (zero external DLL needed)
-    const direct = DirectVigemClient.connect();
-    if (direct) {
-      this.directVigem = direct;
-      return;
-    }
+    try {
+      // 1. Prefer direct Win32 DeviceIoControl client (zero external DLL needed)
+      const direct = DirectVigemClient.connect();
+      if (direct) {
+        this.directVigem = direct;
+        return;
+      }
 
-    // 2. Fallback to ViGEmClient.dll if present on PATH
-    const api = tryLoadVigemDll();
-    if (!api) return;
-    const client = api.alloc();
-    if (!client) return;
-    // VIGEM_ERROR_NONE = 0x20000000
-    const res = api.connect(client);
-    if (res !== 0x20000000) {
-      api.free(client);
-      return;
+      // 2. Fallback to ViGEmClient.dll if present on PATH
+      const api = tryLoadVigemDll();
+      if (!api) return;
+      const client = api.alloc();
+      if (!client) return;
+      // VIGEM_ERROR_NONE = 0x20000000
+      const res = api.connect(client);
+      if (res !== 0x20000000) {
+        api.free(client);
+        return;
+      }
+      this.vigemDll = api;
+      this.vigemDllClient = client;
+    } catch (err) {
+      console.warn("[remotecontrol] initVigem failed, falling back to keyboard-mouse:", err);
     }
-    this.vigemDll = api;
-    this.vigemDllClient = client;
   }
 
   private disposeVigemHandles(): void {

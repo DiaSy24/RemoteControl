@@ -1154,7 +1154,18 @@ function bindEvents(s: DashboardSnapshot): void {
 
 async function boot(): Promise<void> {
   if (window.rc) {
-    snapshot = await window.rc.getSnapshot();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        snapshot = await window.rc.getSnapshot();
+        break;
+      } catch (err) {
+        if (attempt === 4) {
+          appRoot.innerHTML = `<div style="padding:32px;color:var(--ink)"><h2>RemoteControl başlatılamadı</h2><p class="muted">${escapeHtml(err instanceof Error ? err.message : String(err))}</p></div>`;
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
     if (!qrModeInitialized && snapshot) {
       qrMode = snapshot.lanRunning
         ? "lan"

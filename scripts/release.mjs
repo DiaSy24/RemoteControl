@@ -327,6 +327,24 @@ if (missing.length) {
   fail(`Yüklemede eksik kaldı: ${missing.join(", ")}. Taslak silindi; yeniden deneyin.`);
 }
 
+// Commit, tag, and push BEFORE publishing the GitHub Release so GitHub binds
+// the release to the exact version-bump commit instead of auto-creating the tag
+// on the previous commit (which caused `git push origin <tag>` to be rejected).
+if (bumped) {
+  out("git", ["add", "package.json", "packages/host/package.json"]);
+  out("git", ["commit", "-m", tag]);
+}
+
+out("git", ["tag", "-f", tag]);
+
+try {
+  run("git", ["push", "origin", "HEAD"]);
+  run("git", ["push", "origin", tag]);
+  console.log(`\n✔ Kaynak kod ve etiket GitHub'a gönderildi: https://github.com/${REPO}`);
+} catch (err) {
+  console.warn(`\n⚠ Git push başarısız: ${err.message}\n  Elle: git push origin HEAD --tags`);
+}
+
 // Publish release with release notes
 const dir = mkdtempSync(join(tmpdir(), "rc-notes-"));
 const file = join(dir, "notes.md");
@@ -335,31 +353,6 @@ try {
   ghOut(["release", "edit", tag, "--repo", REPO, "--draft=false", "--latest", "--notes-file", file]);
 } finally {
   rmSync(dir, { recursive: true, force: true });
-}
-
-if (bumped) {
-  out("git", ["add", "package.json", "packages/host/package.json"]);
-  out("git", ["commit", "-m", tag]);
-}
-
-// Create tag if not already present
-let tagExists = false;
-try {
-  out("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`]);
-  tagExists = true;
-} catch {
-  tagExists = false;
-}
-if (!tagExists) {
-  out("git", ["tag", tag]);
-}
-
-try {
-  run("git", ["push", "origin", "HEAD"]);
-  run("git", ["push", "origin", tag]);
-  console.log(`\n✔ Kaynak kod ve etiket GitHub'a gönderildi: https://github.com/${REPO}`);
-} catch (err) {
-  console.warn(`\n⚠ Git push başarısız: ${err.message}\n  Elle: git push origin HEAD --tags`);
 }
 
 console.log(`\n✔ ${tag} yayınlandı: https://github.com/${REPO}/releases/tag/${tag}`);

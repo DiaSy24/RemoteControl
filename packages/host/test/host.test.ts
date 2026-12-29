@@ -15,6 +15,8 @@ import {
   IOCTL_VIGEM_WAIT_DEVICE_READY,
   IOCTL_XUSB_SUBMIT_REPORT,
   buildXusbSubmitReportBuffer,
+  isInvalidHandle,
+  makeOverlapped,
 } from "../src/main/vigem.ts";
 import {
   CURRENT_CONFIG_VERSION,
@@ -307,6 +309,18 @@ test("ViGEmBus IOCTL codes and XUSB_SUBMIT_REPORT binary layout match BusShared.
   assert.equal(IOCTL_VIGEM_CHECK_VERSION, 0x002aa00c);
   assert.equal(IOCTL_VIGEM_WAIT_DEVICE_READY, 0x002aa010);
   assert.equal(IOCTL_XUSB_SUBMIT_REPORT, 0x002aa804);
+
+  // koffi intptr_t returns JS numbers for values within MAX_SAFE_INTEGER and bigint outside.
+  assert.equal(isInvalidHandle(0), true);
+  assert.equal(isInvalidHandle(-1), true);
+  assert.equal(isInvalidHandle(0n), true);
+  assert.equal(isInvalidHandle(-1n), true);
+  assert.equal(isInvalidHandle(740), false);
+  assert.equal(isInvalidHandle(740n), false);
+
+  const ovNum = makeOverlapped(740);
+  const ovBig = makeOverlapped(740n);
+  assert.deepEqual(ovNum, ovBig);
 
   const buf = buildXusbSubmitReportBuffer(1, {
     wButtons: 0x1000,
