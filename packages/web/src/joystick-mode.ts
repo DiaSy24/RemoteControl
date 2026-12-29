@@ -97,6 +97,7 @@ export class PhoneJoystickMode {
   private touchSteeringActive = false;
   private lastGamepadSig = "";
   private lastDigitalStateSig = "";
+  private lastZeroAxisSig = "";
 
   // Hardware & browser lifecycle
   private gyro: SteeringGyroController;
@@ -389,6 +390,7 @@ export class PhoneJoystickMode {
 
     this.lastGamepadSig = "";
     this.lastDigitalStateSig = "";
+    this.lastZeroAxisSig = "";
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 },
       true,
@@ -422,18 +424,22 @@ export class PhoneJoystickMode {
     const ry = this.rightStick.y;
 
     // Upgrade to reliable channel whenever steering/pedal crosses active/idle threshold
-    // so unreliable UDP-style drops never miss turning or returning to center.
+    // or returns to exact neutral (0) so unreliable drops never leave analog steering drifting.
     const digitalSig = `${lx < -4500 ? -1 : lx > 4500 ? 1 : 0}:${ly < -4500 ? -1 : ly > 4500 ? 1 : 0}:${lt > 25 ? 1 : 0}:${rt > 25 ? 1 : 0}:${buttons}`;
     const digitalChanged = digitalSig !== this.lastDigitalStateSig;
     this.lastDigitalStateSig = digitalSig;
 
+    const zeroAxisSig = `${lx === 0 ? 0 : 1}:${ly === 0 ? 0 : 1}:${rx === 0 ? 0 : 1}:${ry === 0 ? 0 : 1}:${lt === 0 ? 0 : 1}:${rt === 0 ? 0 : 1}`;
+    const zeroTransition = zeroAxisSig !== this.lastZeroAxisSig;
+    this.lastZeroAxisSig = zeroAxisSig;
+
     const sig = `${buttons}:${lx}:${ly}:${rx}:${ry}:${lt}:${rt}`;
-    if (!reliable && !digitalChanged && sig === this.lastGamepadSig) return;
+    if (!reliable && !digitalChanged && !zeroTransition && sig === this.lastGamepadSig) return;
     this.lastGamepadSig = sig;
 
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons, lx, ly, rx, ry, lt, rt },
-      reliable || digitalChanged,
+      reliable || digitalChanged || zeroTransition,
     );
   }
 

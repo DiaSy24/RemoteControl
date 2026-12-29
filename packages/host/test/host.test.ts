@@ -9,6 +9,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { DEFAULT_STUN_SERVERS, GamepadButtonMask, SCANCODES } from "@remotecontrol/shared";
 import { GamepadInjector } from "../src/main/gamepad.ts";
 import {
+  IOCTL_VIGEM_BASE,
   IOCTL_VIGEM_CHECK_VERSION,
   IOCTL_VIGEM_PLUGIN_TARGET,
   IOCTL_VIGEM_UNPLUG_TARGET,
@@ -304,11 +305,13 @@ test("generated desktop, tray, and mobile PWA icons exist with valid headers and
 });
 
 test("ViGEmBus IOCTL codes and XUSB_SUBMIT_REPORT binary layout match BusShared.h", () => {
+  assert.equal(IOCTL_VIGEM_BASE, 0x801);
   assert.equal(IOCTL_VIGEM_PLUGIN_TARGET, 0x002aa004);
   assert.equal(IOCTL_VIGEM_UNPLUG_TARGET, 0x002aa008);
   assert.equal(IOCTL_VIGEM_CHECK_VERSION, 0x002aa00c);
   assert.equal(IOCTL_VIGEM_WAIT_DEVICE_READY, 0x002aa010);
-  assert.equal(IOCTL_XUSB_SUBMIT_REPORT, 0x002aa804);
+  // IOCTL_VIGEM_BASE (0x801) + 0x201 = 0xA02 -> CTL_CODE(0x2a, 0xa02, 0, 2) = 0x002aa808
+  assert.equal(IOCTL_XUSB_SUBMIT_REPORT, 0x002aa808);
 
   // koffi intptr_t returns JS numbers for values within MAX_SAFE_INTEGER and bigint outside.
   assert.equal(isInvalidHandle(0), true);
@@ -407,6 +410,52 @@ test("GamepadInjector keyboard fallback maps racing-arrows (NFS), racing-wasd, a
   assert.equal(mouse.get("left"), false);
   assert.equal(mouse.get("right"), false);
   assert.equal(keys.get("KeyW"), false);
+});
+
+test("GamepadInjector setMode releases held inputs and switches cleanly between modes", () => {
+  const keys = new Map<string, boolean>();
+  const scanToCode = new Map<string, string>(
+    Object.entries(SCANCODES).map(([code, e]) => [`${e.scan}:${e.extended}`, code]),
+  );
+
+  const injector = new GamepadInjector({
+    disableVigem: true,
+    sink: {
+      sendKeyScan(scan, extended, down) {
+        const code = scanToCode.get(`${scan}:${extended}`) ?? `${scan}:${extended}`;
+        keys.set(code, down);
+      },
+      sendMouseButton() {},
+      sendMouseMoveRelative() {},
+    },
+  });
+
+  injector.setKeyProfile("racing-arrows");
+  injector.inject({
+    type: "gamepad",
+    padIndex: 0,
+    buttons: GamepadButtonMask.A,
+    lx: 20000,
+    ly: 0,
+    rx: 0,
+    ry: 0,
+    lt: 0,
+    rt: 255,
+  });
+  assert.equal(keys.get("ArrowUp"), true);
+  assert.equal(keys.get("ArrowRight"), true);
+  assert.equal(keys.get("Space"), true);
+
+  // Switching mode must release all currently held keys
+  assert.equal(injector.setMode("keyboard-mouse"), "keyboard-mouse");
+  assert.equal(keys.get("ArrowUp"), false);
+  assert.equal(keys.get("ArrowRight"), false);
+  assert.equal(keys.get("Space"), false);
+
+  // When ViGEm is disabled, requesting auto/vigem falls back gracefully to keyboard-mouse
+  assert.equal(injector.setMode("vigem"), "keyboard-mouse");
+  assert.equal(injector.setMode("auto"), "keyboard-mouse");
+  injector.dispose();
 });
 
 test("instance-bridge focuses running instance across loopback with token auth and cleans up", async () => {

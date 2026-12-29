@@ -140,6 +140,7 @@ export class GamepadInjector {
 
   private mode: "auto" | "vigem" | "keyboard-mouse" = "auto";
   private keyProfile: GamepadKeyProfile = "racing-arrows";
+  private lastRecoveryAt = 0;
 
   // Keyboard/mouse emulation state
   private heldKeys = new Set<string>();
@@ -230,11 +231,38 @@ export class GamepadInjector {
     return this.backend;
   }
 
+  private get hasPluggedVigemTarget(): boolean {
+    if (this.directVigem) return this.directVigem.isTargetPlugged;
+    return Boolean(this.vigemDll && this.vigemDllClient && this.vigemDllTarget);
+  }
+
+  private unplugVigemTarget(): void {
+    if (this.directVigem) {
+      this.directVigem.unplugTarget();
+    }
+    if (this.vigemDll && this.vigemDllClient && this.vigemDllTarget) {
+      try {
+        this.vigemDll.targetRemove(this.vigemDllClient, this.vigemDllTarget);
+        this.vigemDll.targetFree(this.vigemDllTarget);
+      } catch {}
+      this.vigemDllTarget = null;
+    }
+  }
+
   setMode(mode: "auto" | "vigem" | "keyboard-mouse"): GamepadBackend {
     this.releaseAll();
     this.mode = mode;
-    if (mode !== "keyboard-mouse" && !this.isVigemAvailable && !this.disableVigem) {
+    if (mode === "keyboard-mouse") {
+      // Detach virtual Xbox 360 target so games immediately accept keyboard/mouse cleanly.
+      this.unplugVigemTarget();
+      return this.backend;
+    }
+    if (!this.isVigemAvailable && !this.disableVigem) {
       this.initVigem();
+    }
+    // Eagerly plug in the virtual Xbox 360 target so games detect the controller right away.
+    if (this.isVigemAvailable) {
+      this.ensureVigemTarget();
     }
     return this.backend;
   }
@@ -276,7 +304,7 @@ export class GamepadInjector {
 
   inject(event: GamepadEvent): void {
     if (this.backend === "vigem" && this.ensureVigemTarget()) {
-      this.submitVigemReport({
+      const report: XusbReportData = {
         wButtons: toXusbButtons(event.buttons),
         bLeftTrigger: event.lt,
         bRightTrigger: event.rt,
@@ -285,7 +313,23 @@ export class GamepadInjector {
         sThumbLY: Math.max(-32768, Math.min(32767, -event.ly)),
         sThumbRX: event.rx,
         sThumbRY: Math.max(-32768, Math.min(32767, -event.ry)),
-      });
+      };
+      if (this.submitVigemReport(report)) return;
+
+      // Rate-limited recovery if the virtual target or bus handle went stale.
+      const now = Date.now();
+      if (now - this.lastRecoveryAt >= 3000) {
+        this.lastRecoveryAt = now;
+        this.unplugVigemTarget();
+        if (this.ensureVigemTarget() && this.submitVigemReport(report)) return;
+        this.disposeVigemHandles();
+        if (!this.disableVigem) {
+          this.initVigem();
+          if (this.ensureVigemTarget()) {
+            this.submitVigemReport(report);
+          }
+        }
+      }
       return;
     }
 
@@ -431,7 +475,7 @@ export class GamepadInjector {
       this.sink.sendMouseButton("right", false);
     }
 
-    if (this.isVigemAvailable) {
+    if (this.hasPluggedVigemTarget) {
       this.submitVigemReport({
         wButtons: 0,
         bLeftTrigger: 0,

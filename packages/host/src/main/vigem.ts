@@ -41,11 +41,20 @@ function busWriteIoctl(func: number): number {
   return ((0x2a << 16) | (2 << 14) | (func << 2)) >>> 0;
 }
 
-export const IOCTL_VIGEM_PLUGIN_TARGET = busWriteIoctl(0x801);
-export const IOCTL_VIGEM_UNPLUG_TARGET = busWriteIoctl(0x802);
-export const IOCTL_VIGEM_CHECK_VERSION = busWriteIoctl(0x803);
-export const IOCTL_VIGEM_WAIT_DEVICE_READY = busWriteIoctl(0x804);
-export const IOCTL_XUSB_SUBMIT_REPORT = busWriteIoctl(0xa01);
+// Official ViGEmBusShared.h base and offsets:
+//   IOCTL_VIGEM_BASE                = 0x801
+//   IOCTL_VIGEM_PLUGIN_TARGET       = BUSENUM_W_IOCTL (IOCTL_VIGEM_BASE + 0x000) -> 0x002AA004
+//   IOCTL_VIGEM_UNPLUG_TARGET       = BUSENUM_W_IOCTL (IOCTL_VIGEM_BASE + 0x001) -> 0x002AA008
+//   IOCTL_VIGEM_CHECK_VERSION       = BUSENUM_W_IOCTL (IOCTL_VIGEM_BASE + 0x002) -> 0x002AA00C
+//   IOCTL_VIGEM_WAIT_DEVICE_READY   = BUSENUM_W_IOCTL (IOCTL_VIGEM_BASE + 0x003) -> 0x002AA010
+//   IOCTL_XUSB_REQUEST_NOTIFICATION = BUSENUM_RW_IOCTL(IOCTL_VIGEM_BASE + 0x200) -> 0x002AE804
+//   IOCTL_XUSB_SUBMIT_REPORT        = BUSENUM_W_IOCTL (IOCTL_VIGEM_BASE + 0x201) -> 0x002AA808
+export const IOCTL_VIGEM_BASE = 0x801;
+export const IOCTL_VIGEM_PLUGIN_TARGET = busWriteIoctl(IOCTL_VIGEM_BASE + 0x000);
+export const IOCTL_VIGEM_UNPLUG_TARGET = busWriteIoctl(IOCTL_VIGEM_BASE + 0x001);
+export const IOCTL_VIGEM_CHECK_VERSION = busWriteIoctl(IOCTL_VIGEM_BASE + 0x002);
+export const IOCTL_VIGEM_WAIT_DEVICE_READY = busWriteIoctl(IOCTL_VIGEM_BASE + 0x003);
+export const IOCTL_XUSB_SUBMIT_REPORT = busWriteIoctl(IOCTL_VIGEM_BASE + 0x201);
 
 const DIGCF_PRESENT = 0x00000002;
 const DIGCF_DEVICEINTERFACE = 0x00000010;
@@ -107,6 +116,7 @@ interface Win32VigemBindings {
     initialState: number,
     name: null,
   ) => NativeHandle;
+  ResetEvent: (hEvent: NativeHandle) => number;
   DeviceIoControl: (
     device: NativeHandle,
     ioControlCode: number,
@@ -154,6 +164,7 @@ function loadWin32Bindings(): Win32VigemBindings | null {
       CreateEventW: kernel32.func(
         "intptr_t __stdcall CreateEventW(void *lpEventAttributes, int bManualReset, int bInitialState, void *lpName)",
       ),
+      ResetEvent: kernel32.func("int __stdcall ResetEvent(intptr_t hEvent)"),
       DeviceIoControl: kernel32.func(
         "int __stdcall DeviceIoControl(intptr_t hDevice, uint32_t dwIoControlCode, const uint8_t *lpInBuffer, uint32_t nInBufferSize, uint8_t *lpOutBuffer, uint32_t nOutBufferSize, uint32_t *lpBytesReturned, uint8_t *lpOverlapped)",
       ),
@@ -197,7 +208,7 @@ function sendIoctl(
   ioctlCode: number,
   inBuf: Uint8Array,
 ): { ok: boolean; lastError: number } {
-  const hEvent = w32.CreateEventW(null, 0, 0, null);
+  const hEvent = w32.CreateEventW(null, 1, 0, null);
   if (isInvalidHandle(hEvent)) return { ok: false, lastError: w32.GetLastError() };
   try {
     const overlapped = makeOverlapped(hEvent);
@@ -245,11 +256,22 @@ export class DirectVigemClient {
   private busHandle: NativeHandle;
   private targetSerialNo = 0;
   private reportEvent: NativeHandle = 0n;
+  private lastError = 0;
+  private lastWarnAt = 0;
 
   private constructor(w32: Win32VigemBindings, busHandle: NativeHandle) {
     this.w32 = w32;
     this.busHandle = busHandle;
-    this.reportEvent = w32.CreateEventW(null, 0, 0, null);
+    // Manual-reset event is required by Win32 GetOverlappedResult for OVERLAPPED I/O.
+    this.reportEvent = w32.CreateEventW(null, 1, 0, null);
+  }
+
+  get isTargetPlugged(): boolean {
+    return this.targetSerialNo > 0;
+  }
+
+  get lastErrorCode(): number {
+    return this.lastError;
   }
 
   static connect(): DirectVigemClient | null {
@@ -366,6 +388,17 @@ export class DirectVigemClient {
       const ready = sendIoctl(this.w32, this.busHandle, IOCTL_VIGEM_WAIT_DEVICE_READY, waitBuf);
       if (ready.ok || ready.lastError === ERROR_INVALID_PARAMETER) {
         this.targetSerialNo = serial;
+        // ViGEmBus initializes new XUSB PDOs with non-zero raw stick bytes until
+        // the first report arrives; immediately submit a clean neutral report.
+        this.updateXbox360({
+          wButtons: 0,
+          bLeftTrigger: 0,
+          bRightTrigger: 0,
+          sThumbLX: 0,
+          sThumbLY: 0,
+          sThumbRX: 0,
+          sThumbRY: 0,
+        });
         return true;
       }
 
@@ -381,6 +414,7 @@ export class DirectVigemClient {
     if (isInvalidHandle(this.busHandle) || this.targetSerialNo <= 0) return false;
     const buf = buildXusbSubmitReportBuffer(this.targetSerialNo, report);
     if (!isInvalidHandle(this.reportEvent)) {
+      this.w32.ResetEvent(this.reportEvent);
       const overlapped = makeOverlapped(this.reportEvent);
       const transferred = new Uint32Array(1);
       const immediate = this.w32.DeviceIoControl(
@@ -393,11 +427,47 @@ export class DirectVigemClient {
         transferred,
         overlapped,
       );
-      if (immediate !== 0) return true;
-      if (this.w32.GetLastError() !== ERROR_IO_PENDING) return false;
-      return this.w32.GetOverlappedResult(this.busHandle, overlapped, transferred, 1) !== 0;
+      if (immediate !== 0) {
+        this.lastError = 0;
+        return true;
+      }
+      const err = this.w32.GetLastError();
+      if (err !== ERROR_IO_PENDING) {
+        this.lastError = err;
+        this.warnReportFailure(err);
+        return false;
+      }
+      const ok = this.w32.GetOverlappedResult(this.busHandle, overlapped, transferred, 1) !== 0;
+      if (!ok) {
+        const ovErr = this.w32.GetLastError();
+        this.lastError = ovErr;
+        this.warnReportFailure(ovErr);
+      } else {
+        this.lastError = 0;
+      }
+      return ok;
     }
-    return sendIoctl(this.w32, this.busHandle, IOCTL_XUSB_SUBMIT_REPORT, buf).ok;
+    const res = sendIoctl(this.w32, this.busHandle, IOCTL_XUSB_SUBMIT_REPORT, buf);
+    this.lastError = res.lastError;
+    if (!res.ok) this.warnReportFailure(res.lastError);
+    return res.ok;
+  }
+
+  private warnReportFailure(errCode: number): void {
+    const now = Date.now();
+    if (now - this.lastWarnAt >= 5000) {
+      this.lastWarnAt = now;
+      console.warn(`[remotecontrol] ViGEmBus XUSB report failed (Win32 error ${errCode})`);
+    }
+  }
+
+  unplugTarget(): void {
+    if (this.targetSerialNo > 0) {
+      try {
+        this.unplugSerial(this.targetSerialNo);
+      } catch {}
+      this.targetSerialNo = 0;
+    }
   }
 
   private unplugSerial(serialNo: number): void {
@@ -410,12 +480,7 @@ export class DirectVigemClient {
   }
 
   dispose(): void {
-    if (this.targetSerialNo > 0) {
-      try {
-        this.unplugSerial(this.targetSerialNo);
-      } catch {}
-      this.targetSerialNo = 0;
-    }
+    this.unplugTarget();
     if (!isInvalidHandle(this.reportEvent)) {
       try {
         this.w32.CloseHandle(this.reportEvent);
