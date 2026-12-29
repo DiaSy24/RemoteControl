@@ -8,10 +8,13 @@
 .tb-title { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:600 }
 .pill { font-size:12px; color:var(--muted); white-space:nowrap }
 .pill.green { color:var(--ok) }
+.pill.cyan { color:var(--accent) }
+.pill.amber { color:var(--warn) }
 .tb-btn,.popover button { border:0; padding:8px; font-size:13px }
 @media(max-width:1050px) { .tb-btn span { display:none } .tb-btn { padding:9px 11px } }
 .stage { background:#08090b; position:relative; min-width:0 }
-#remote-video { width:100%; height:100%; object-fit:contain; outline:none; position:absolute }
+#video-wrap { position:relative; width:100%; height:100%; touch-action:none }
+#remote-video { width:100%; height:100%; object-fit:contain; outline:none; position:absolute; inset:0; cursor:none }
 .drawer,.popover,.auth-card {
   display:grid; gap:14px; padding:18px; background:var(--panel);
   border:1px solid var(--line); border-radius:14px; box-shadow:0 8px 36px #0003

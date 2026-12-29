@@ -2,10 +2,12 @@ import { contextBridge, ipcRenderer } from "electron";
 import type {
   BlackoutState,
   ClientControlMessage,
+  ConnectionTransport,
   DiscoveredHost,
   HostCapabilities,
   HostControlMessage,
   InputEvent,
+  LanEndpointHint,
   ScreenInfo,
   SignalMessage,
   StreamConfig,
@@ -18,6 +20,7 @@ export interface DashboardSnapshot {
   hostName: string;
   initialPasswordHint?: string;
   lanEnabled: boolean;
+  lanDiscoveryEnabled: boolean;
   lanRunning: boolean;
   lanError: string;
   lanPort: number;
@@ -35,7 +38,13 @@ export interface DashboardSnapshot {
   clipboardSync: boolean;
   autostart: boolean;
   startMinimized: boolean;
-  connectedClients: Array<{ peerId: string; label: string; lanDirect: boolean; connectedAt: number }>;
+  connectedClients: Array<{
+    peerId: string;
+    label: string;
+    lanDirect: boolean;
+    transport: ConnectionTransport;
+    connectedAt: number;
+  }>;
   discoveredHosts: DiscoveredHost[];
   savedDevices: Array<{
     id: string;
@@ -95,7 +104,10 @@ const api = {
     signalUrl?: string;
     accessToken?: string;
     password?: string;
+    connectMode?: "auto" | "lan" | "wan";
   }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke("rc:open-viewer", target),
+  updateSavedDeviceLan: (deviceId: string, lanAddress: string, lanPort: number): Promise<void> =>
+    ipcRenderer.invoke("rc:update-saved-device-lan", { deviceId, lanAddress, lanPort }),
   saveDevice: (device: {
     id?: string;
     name: string;
@@ -130,8 +142,12 @@ const api = {
   sendSignalToMain: (peerId: string, lanDirect: boolean, msg: SignalMessage): void => {
     ipcRenderer.send("rc:signal-from-capture", { peerId, lanDirect, msg });
   },
-  getIceServers: (lanDirect: boolean): Promise<RTCIceServer[]> =>
-    ipcRenderer.invoke("rc:get-ice-servers", lanDirect),
+  getIceServers: (lanDirect: boolean, includeRelay = false): Promise<RTCIceServer[]> =>
+    ipcRenderer.invoke("rc:get-ice-servers", lanDirect, includeRelay),
+  getLanHints: (): Promise<LanEndpointHint[]> => ipcRenderer.invoke("rc:get-lan-hints"),
+  updatePeerTransport: (peerId: string, transport: ConnectionTransport): void => {
+    ipcRenderer.send("rc:peer-transport", { peerId, transport });
+  },
   authenticatePeer: (
     peerId: string,
     lanDirect: boolean,

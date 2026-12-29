@@ -24,6 +24,7 @@ export interface HostCapabilities {
   hostName: string;
   /** Local LAN address info advertised to clients for future direct connections. */
   lanAddress?: string;
+  lanAddresses?: string[];
   lanPort?: number;
 }
 
@@ -40,6 +41,7 @@ export type ClientControlMessage =
   | { type: "stream-config"; config: Partial<StreamConfig> }
   | { type: "select-screen"; screenId: string }
   | { type: "presence"; visible: boolean }
+  | { type: "media-pause"; paused: boolean }
   | { type: "blackout-set"; active: boolean; lockInput?: boolean }
   | { type: "blackout-pin"; pin: string }
   | { type: "clipboard-sync"; text: string; originId: string }
@@ -71,6 +73,8 @@ export type HostControlMessage =
     }
   | { type: "blackout-state"; state: BlackoutState }
   | { type: "clipboard-sync"; text: string; originId: string }
+  | { type: "transport-update"; transport: ConnectionTransport }
+  | { type: "gamepad-backend"; backend: GamepadBackend }
   | { type: "capture-status"; state: "ok" | "recovering" | "failed"; detail?: string }
   | { type: "pong"; t: number }
   | { type: "disconnect"; reason?: string };

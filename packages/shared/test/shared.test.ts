@@ -1,9 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  classifyIceCandidatePair,
   decodeInput,
+  DEFAULT_STREAM_CONFIG,
+  DEFAULT_STUN_SERVERS,
   encodeInput,
+  formatTransportLabel,
   GamepadButtonMask,
+  getTransportTone,
+  isPrivateNetworkAddress,
   MouseButtonCode,
   normalizeDeviceId,
   orderVideoCodecs,
@@ -11,7 +17,6 @@ import {
   sanitizeStreamConfig,
   tuneAudioSdp,
   tuneVideoSdp,
-  DEFAULT_STREAM_CONFIG,
 } from "../src/index.ts";
 
 test("binary input roundtrip: mouse-move-relative, X1/X2 mouse buttons, gamepad", () => {
@@ -66,6 +71,31 @@ test("binary input roundtrip: mouse-move-relative, X1/X2 mouse buttons, gamepad"
   const txt = encodeInput({ type: "text", text: "Türkçe ğüşıöç!" });
   assert.ok(txt);
   assert.deepEqual(decodeInput(txt), { type: "text", text: "Türkçe ğüşıöç!" });
+
+  // Extreme clamping for analog steering & triggers
+  const clampedPad = encodeInput({
+    type: "gamepad",
+    padIndex: 0,
+    buttons: GamepadButtonMask.Guide | GamepadButtonMask.LStick | GamepadButtonMask.RStick,
+    lx: -50000,
+    ly: 50000,
+    rx: 0,
+    ry: 0,
+    lt: -10,
+    rt: 300,
+  });
+  assert.ok(clampedPad);
+  assert.deepEqual(decodeInput(clampedPad), {
+    type: "gamepad",
+    padIndex: 0,
+    buttons: GamepadButtonMask.Guide | GamepadButtonMask.LStick | GamepadButtonMask.RStick,
+    lx: -32768,
+    ly: 32767,
+    rx: 0,
+    ry: 0,
+    lt: 0,
+    rt: 255,
+  });
 });
 
 test("stream-config resolves LAN gaming profile vs WAN relay profile", () => {
@@ -147,4 +177,57 @@ test("normalizeDeviceId formats codes and rejects invalid inputs", () => {
   assert.equal(normalizeDeviceId("ab"), "");
   assert.equal(normalizeDeviceId("   "), "");
   assert.equal(normalizeDeviceId("A".repeat(40)), "");
+});
+
+test("network transport classification distinguishes LAN direct, LAN P2P, WAN P2P, and Cloudflare Relay", () => {
+  assert.ok(DEFAULT_STUN_SERVERS.length > 0);
+  assert.equal(isPrivateNetworkAddress("192.168.1.42"), true);
+  assert.equal(isPrivateNetworkAddress("10.0.0.5"), true);
+  assert.equal(isPrivateNetworkAddress("172.16.4.9"), true);
+  assert.equal(isPrivateNetworkAddress("172.32.0.1"), false);
+  assert.equal(isPrivateNetworkAddress("8.8.8.8"), false);
+  assert.equal(isPrivateNetworkAddress("abcd-1234.local"), true);
+  assert.equal(isPrivateNetworkAddress("fe80::1"), true);
+
+  assert.equal(classifyIceCandidatePair(undefined, undefined, true), "lan-direct");
+  assert.equal(
+    classifyIceCandidatePair(
+      { candidateType: "host", address: "192.168.1.42" },
+      { candidateType: "prflx", address: "192.168.1.88" },
+      false,
+    ),
+    "lan-p2p",
+  );
+  assert.equal(
+    classifyIceCandidatePair(
+      { candidateType: "host", address: "192.168.1.42" },
+      { candidateType: "host", address: "peer.local" },
+      false,
+    ),
+    "lan-p2p",
+  );
+  assert.equal(
+    classifyIceCandidatePair(
+      { candidateType: "srflx", address: "203.0.113.10" },
+      { candidateType: "srflx", address: "198.51.100.22" },
+      false,
+    ),
+    "wan-p2p",
+  );
+  assert.equal(
+    classifyIceCandidatePair(
+      { candidateType: "relay", address: "162.159.192.1" },
+      { candidateType: "srflx", address: "198.51.100.22" },
+      false,
+    ),
+    "relay",
+  );
+
+  assert.equal(formatTransportLabel("lan-direct"), "Yerel Ağ (Doğrudan)");
+  assert.equal(formatTransportLabel("lan-p2p"), "Yerel Ağ (P2P)");
+  assert.equal(formatTransportLabel("wan-p2p"), "İnternet (Doğrudan P2P)");
+  assert.equal(formatTransportLabel("relay"), "Cloudflare Relay");
+  assert.equal(getTransportTone("lan-p2p"), "green");
+  assert.equal(getTransportTone("wan-p2p"), "cyan");
+  assert.equal(getTransportTone("relay"), "amber");
 });

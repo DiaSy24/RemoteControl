@@ -1,4 +1,4 @@
-import { normalizeDeviceId } from "@remotecontrol/shared";
+import { DEFAULT_STUN_SERVERS, normalizeDeviceId } from "@remotecontrol/shared";
 export { Room } from "./room.js";
 
 export interface Env {
@@ -10,9 +10,7 @@ export interface Env {
   TURN_KEY_SECRET?: string;
 }
 
-const FALLBACK_ICE: RTCIceServer[] = [
-  { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
-];
+const FALLBACK_ICE: RTCIceServer[] = DEFAULT_STUN_SERVERS;
 
 const TURN_TTL_SECONDS = 3600;
 
@@ -116,7 +114,11 @@ export default {
       if (rawDeviceId !== null && !deviceId) {
         return new Response("Invalid deviceId", { status: 400, headers: corsHeaders(request) });
       }
-      const iceServers = deviceId ? await fetchTurnCredentials(env, deviceId) : FALLBACK_ICE;
+      const mode = url.searchParams.get("mode")?.toLowerCase();
+      const relayParam = url.searchParams.get("relay");
+      const stunOnly = mode === "stun" || relayParam === "0" || relayParam === "false";
+      const iceServers =
+        deviceId && !stunOnly ? await fetchTurnCredentials(env, deviceId) : FALLBACK_ICE;
       return Response.json({ iceServers }, { headers: corsHeaders(request) });
     }
 

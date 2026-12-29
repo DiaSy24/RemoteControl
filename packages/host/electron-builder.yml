@@ -11,6 +11,13 @@ extraResources:
     to: web-dist
     filter:
       - "**/*"
+  - from: build
+    to: icons
+    filter:
+      - "icon.ico"
+      - "icon.png"
+      - "tray-16.png"
+      - "tray-32.png"
 asarUnpack:
   - "**/node_modules/koffi/**"
   - out/main/input-lock-worker.mjs
@@ -23,6 +30,7 @@ electronLanguages:
   - tr
   - en-US
 win:
+  icon: build/icon.ico
   target:
     - target: nsis
       arch:
@@ -30,6 +38,9 @@ win:
   artifactName: "${productName}-Setup-${version}.${ext}"
   requestedExecutionLevel: asInvoker
 nsis:
+  installerIcon: build/icon.ico
+  uninstallerIcon: build/icon.ico
+  installerHeaderIcon: build/icon.ico
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true

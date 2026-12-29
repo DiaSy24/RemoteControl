@@ -13,6 +13,12 @@ const paths = {
   menu: "M4 7h16M4 12h16M4 17h16",
   full: "M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6",
   lock: "M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0v3m-4 4v3",
+  wheel: "M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18z M12 10a2 2 0 1 0 0 4a2 2 0 1 0 0-4z M3.5 10h6.6m3.8 0h6.6M12 14v7",
+  plus: "M12 5v14M5 12h14",
+  edit: "M4 20h4l10-10-4-4L4 16v4z M13 7l4 4",
+  moon: "M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z",
+  target: "M12 3v3m0 12v3M3 12h3m12 0h3 M12 7a5 5 0 1 0 0 10a5 5 0 1 0 0-10z",
+  trash: "M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13",
 };
 export function icon(name: keyof typeof paths): string {
   return `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${paths[name]}"/></svg>`;

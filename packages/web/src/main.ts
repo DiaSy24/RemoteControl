@@ -5,8 +5,12 @@ import {
   STREAM_CODEC_OPTIONS,
   STREAM_FPS_OPTIONS,
   STREAM_SCALE_OPTIONS,
+  formatTransportLabel,
+  getTransportTone,
   normalizeDeviceId,
   type BlackoutState,
+  type ConnectionTransport,
+  type GamepadBackend,
   type HostControlMessage,
   type ScreenInfo,
   type StreamCodec,
@@ -17,9 +21,13 @@ import {
 } from "@remotecontrol/shared";
 import { MobileGameOverlay } from "./game-controls.js";
 import { WebGamepadPoller } from "./gamepad.js";
+import { PhoneJoystickMode } from "./joystick-mode.js";
+import { attachKeyboardInput, type KeyboardInputController } from "./keyboard.js";
+import { attachKeyboardMode, type KeyboardModeHandle } from "./keyboard-mode.js";
 import { RemotePeerClient } from "./peer.js";
-import { PointerController } from "./pointer.js";
+import { attachPointerInput, normalizedToClient, type PointerInputHandle } from "./pointer.js";
 import { StreamStatsTracker, type TelemetrySnapshot } from "./stats.js";
+import { attachViewTransform, type ViewTransformHandle } from "./view-transform.js";
 
 const root = document.getElementById("root")!;
 const urlParams = new URLSearchParams(location.search);
@@ -97,10 +105,10 @@ let activeScreenId = isDemo ? "1" : "";
 let blackoutState: BlackoutState | null = null;
 let hudVisible = isDemo;
 let sheetVisible = false;
-let kbVisible = false;
 let gamepadName: string | null = null;
 let latestStats: TelemetrySnapshot = {
-  transportLabel: "Yerel ağ",
+  transport: "lan-direct",
+  transportLabel: formatTransportLabel("lan-direct"),
   renderFps: 60,
   targetFps: 60,
   bitrateMbps: 31.4,
@@ -114,8 +122,14 @@ let latestStats: TelemetrySnapshot = {
 };
 
 let peer: RemotePeerClient | null = null;
-let pointer: PointerController | null = null;
+let pointer: PointerInputHandle | null = null;
+let keyboard: KeyboardInputController | null = null;
+let keyboardMode: KeyboardModeHandle | null = null;
+let viewTransform: ViewTransformHandle | null = null;
+let stageEvents: AbortController | null = null;
 let gameOverlay: MobileGameOverlay | null = null;
+let joystickMode: PhoneJoystickMode | null = null;
+let hostGamepadBackend: GamepadBackend = "keyboard-mouse";
 let gamepadPoller: WebGamepadPoller | null = null;
 let statsTracker: StreamStatsTracker | null = null;
 
@@ -150,7 +164,7 @@ function renderConnectScreen(): void {
           <div class="brand-icon">${icon("devices")}</div>
           <div>
             <h1>RemoteControl</h1>
-            <p>${isLanHosted && !isWanMode ? "Yerel ağ bağlantısı" : "Uzaktan bilgisayara bağlan"}</p>
+            <p>${isLanHosted && !isWanMode ? "Yerel ağ · Doğrudan bağlantı (Sıfır Bulut)" : "İnternet bağlantısı · Doğrudan P2P öncelikli"}</p>
           </div>
         </div>
 
@@ -159,11 +173,17 @@ function renderConnectScreen(): void {
             ? `<div class="lan-banner">
                 <div>
                   <strong>${escapeHtml(lanInfo.hostName)}</strong><br/>
-                  <span>${lanInfo.screensCount} ekran · ${lanInfo.maxRefreshRate} Hz</span>
+                  <span>${lanInfo.screensCount} ekran · ${lanInfo.maxRefreshRate} Hz · Doğrudan yerel ağ</span>
                 </div>
-                <span class="bar-pill">LAN</span>
+                <span class="bar-pill green">Yerel Ağ</span>
               </div>`
-            : ""
+            : `<div class="lan-banner">
+                <div>
+                  <strong>Akıllı Bağlantı</strong><br/>
+                  <span>Aynı Wi-Fi'daysanız doğrudan yerel bağlantı kurulur; Cloudflare yalnızca gerektiğinde devreye girer.</span>
+                </div>
+                <span class="bar-pill cyan">P2P</span>
+              </div>`
         }
 
         ${
@@ -358,6 +378,10 @@ function renderSheetContent(sheetEl: HTMLElement): void {
       <span>Gizlilik ekranı</span>
       <input id="sh-blackout" type="checkbox" ${blackoutState?.active ? "checked" : ""} />
     </label>
+    <label class="sheet-row">
+      <span>Dikey klavye modu</span>
+      <input id="sh-kb-mode" type="checkbox" ${(keyboardMode?.isEnabled() ?? true) ? "checked" : ""} />
+    </label>
     ${
       gameOverlay?.isVisible
         ? `<button class="bar-btn" id="btn-edit-game">Oyun Tuşlarını Düzenle</button>`
@@ -393,6 +417,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
   if (shScreen) {
     shScreen.onchange = () => {
       activeScreenId = shScreen.value;
+      viewTransform?.reset();
       peer?.sendControl({ type: "select-screen", screenId: shScreen.value });
     };
   }
@@ -406,6 +431,12 @@ function renderSheetContent(sheetEl: HTMLElement): void {
   sheetEl.querySelector<HTMLInputElement>("#sh-blackout")!.onchange = (e) => {
     peer?.sendControl({ type: "blackout-set", active: (e.target as HTMLInputElement).checked, lockInput: true });
   };
+  const shKbMode = sheetEl.querySelector<HTMLInputElement>("#sh-kb-mode");
+  if (shKbMode) {
+    shKbMode.onchange = () => {
+      keyboardMode?.setEnabled(shKbMode.checked);
+    };
+  }
   const btnEditGame = sheetEl.querySelector<HTMLButtonElement>("#btn-edit-game");
   if (btnEditGame) {
     btnEditGame.onclick = () => {
@@ -419,25 +450,29 @@ function renderSheetContent(sheetEl: HTMLElement): void {
 
 function mountSessionStage(): HTMLVideoElement {
   root.innerHTML = `
-    <div class="session-stage">
-      ${
-        isDemo
-          ? `<div class="demo-backdrop">
-              <div class="demo-grid">
-                <div style="font-size:20px;font-weight:600">Yayın önizlemesi</div>
-                <div style="margin-top:6px;font-size:13px">2560 × 1440 · 60 FPS</div>
-              </div>
-            </div>`
-          : ""
-      }
-      <video id="stage-video" tabindex="-1" autoplay playsinline></video>
+    <div class="session-stage" id="session-stage">
+      <div id="video-wrap">
+        ${
+          isDemo
+            ? `<div class="demo-backdrop">
+                <div class="demo-grid">
+                  <div style="font-size:20px;font-weight:600">Yayın önizlemesi</div>
+                  <div style="margin-top:6px;font-size:13px">2560 × 1440 · 60 FPS</div>
+                </div>
+              </div>`
+            : ""
+        }
+        <video id="stage-video" tabindex="-1" autoplay playsinline disablepictureinpicture disableremoteplayback></video>
+        <div id="local-cursor" hidden></div>
+      </div>
       <button class="bar-btn" id="toggle-bar" title="Araç çubuğunu aç veya gizle" aria-expanded="true">${icon("menu")}</button>
 
       <div class="float-bar" role="toolbar" aria-label="Oturum kontrolleri">
-        <span class="bar-pill" id="pill-net">${latestStats.transportLabel}</span>
+        <span class="bar-pill ${getTransportTone(latestStats.transport)}" id="pill-net">${escapeHtml(latestStats.transportLabel)}</span>
         <span class="bar-pill hidden" id="pill-pad">Kol</span>
         ${[
           ["plock", "mouse", "Oyun faresi"], ["game-pad", "pad", "Oyun tuşları"],
+          ["joystick", "wheel", "Joystick"],
           ["hud", "chart", "Performans"], ["kb", "keys", "Klavye"],
           ["stream", "stream", "Yayın"],
           ...(document.fullscreenEnabled ? [["full", "full", "Tam ekran"]] : []),
@@ -445,45 +480,130 @@ function mountSessionStage(): HTMLVideoElement {
         ].map(([id, glyph, label]) => `<button class="bar-btn ${id === "exit" ? "danger" : ""} ${id === "hud" && hudVisible ? "active" : ""}" id="btn-${id}" title="${label}" aria-label="${label}">${icon(glyph as Parameters<typeof icon>[0])}<span>${label}</span></button>`).join("")}
       </div>
 
+      <div id="web-kb-keys" class="kb-keys hidden" role="toolbar" aria-label="Özel klavye tuşları">
+        <button type="button" class="bar-btn" data-tap="Escape">Esc</button>
+        <button type="button" class="bar-btn" data-tap="Tab">Tab</button>
+        <button type="button" class="bar-btn mod-key" data-key="ControlLeft" aria-pressed="false">Ctrl</button>
+        <button type="button" class="bar-btn mod-key" data-key="AltLeft" aria-pressed="false">Alt</button>
+        <button type="button" class="bar-btn mod-key" data-key="ShiftLeft" aria-pressed="false">Shift</button>
+        <button type="button" class="bar-btn mod-key" data-key="MetaLeft" aria-pressed="false">Win</button>
+        <button type="button" class="bar-btn" data-tap="ArrowLeft" aria-label="Sol ok">←</button>
+        <button type="button" class="bar-btn" data-tap="ArrowDown" aria-label="Aşağı ok">↓</button>
+        <button type="button" class="bar-btn" data-tap="ArrowUp" aria-label="Yukarı ok">↑</button>
+        <button type="button" class="bar-btn" data-tap="ArrowRight" aria-label="Sağ ok">→</button>
+      </div>
+
+      <textarea
+        id="soft-keyboard"
+        rows="1"
+        spellcheck="false"
+        autocapitalize="off"
+        autocomplete="off"
+        autocorrect="off"
+        enterkeyhint="enter"
+        data-lpignore="true"
+        data-1p-ignore
+      ></textarea>
+
       <div id="web-hud" class="hud ${hudVisible ? "" : "hidden"}"></div>
       <div id="web-sheet" class="sheet ${sheetVisible ? "" : "hidden"}"></div>
       <div id="web-game-overlay" class="game-overlay hidden"></div>
-      <form id="web-kb-bar" class="kb-bar hidden">
-        <input id="web-kb-input" type="text" placeholder="Uzak bilgisayara yazılacak metin..." autocomplete="off" />
-        <button type="submit" class="bar-btn active">Gönder</button>
-        <button type="button" class="bar-btn" aria-label="Kapat" id="btn-kb-close">✕</button>
-      </form>
+      <div id="web-joystick-mode" class="joystick-layer hidden"></div>
     </div>
   `;
 
+  const stageEl = document.getElementById("session-stage")!;
+  const videoWrap = document.getElementById("video-wrap")!;
   const video = document.getElementById("stage-video") as HTMLVideoElement;
+  const localCursor = document.getElementById("local-cursor")!;
   const hudEl = document.getElementById("web-hud")!;
   const sheetEl = document.getElementById("web-sheet")!;
   const gameEl = document.getElementById("web-game-overlay")!;
-  const kbForm = document.getElementById("web-kb-bar") as HTMLFormElement;
-  const kbInput = document.getElementById("web-kb-input") as HTMLInputElement;
+  const joyEl = document.getElementById("web-joystick-mode")!;
+  const kbKeysEl = document.getElementById("web-kb-keys")!;
+  const softKeyboardInput = document.getElementById("soft-keyboard") as HTMLTextAreaElement;
+  const btnKb = document.getElementById("btn-kb") as HTMLButtonElement;
+  const btnPlock = document.getElementById("btn-plock") as HTMLButtonElement;
   const pillPad = document.getElementById("pill-pad")!;
   const toggle = document.getElementById("toggle-bar")!;
   toggle.onclick = () => {
     const hidden = root.querySelector(".float-bar")!.classList.toggle("hidden");
     toggle.setAttribute("aria-expanded", String(!hidden));
   };
+
+  viewTransform = attachViewTransform(videoWrap, video);
+  keyboardMode = attachKeyboardMode(stageEl, softKeyboardInput);
+
   renderHudContent(hudEl);
   renderSheetContent(sheetEl);
 
-  pointer = new PointerController(
-    video,
-    (ev, rel) => peer?.sendInput(ev, rel),
-    () => authenticated && !sheetVisible && !kbVisible,
-  );
+  pointer = attachPointerInput(videoWrap, video, (ev, rel) => peer?.sendInput(ev, rel), {
+    isReady: () => authenticated && !sheetVisible && !joystickMode?.isActive,
+    onCursorMove(x, y, active) {
+      const wrapRect = videoWrap.getBoundingClientRect();
+      const point = normalizedToClient(video, x, y);
+      localCursor.style.left = `${point.x - wrapRect.left}px`;
+      localCursor.style.top = `${point.y - wrapRect.top}px`;
+      localCursor.hidden = false;
+      localCursor.style.opacity = active ? "1" : "0";
+    },
+    onDragStateChange(dragging) {
+      localCursor.classList.toggle("dragging", dragging);
+    },
+    viewTransform,
+    isRelativeLook: () => Boolean(gameOverlay?.isVisible),
+  });
+
+  keyboard = attachKeyboardInput((ev, rel) => peer?.sendInput(ev, rel), {
+    toolbar: kbKeysEl,
+    softKeyboardInput,
+    keyboardToggleButton: btnKb,
+    isReady: () => authenticated && !sheetVisible && !joystickMode?.isActive,
+    onBeforeShowKeyboard: async () => {
+      if (sheetVisible) document.getElementById("btn-close-sheet")?.click();
+      await keyboardMode?.prepareForKeyboard();
+    },
+    onSoftFocusChange(focused) {
+      btnKb.classList.toggle("active", focused);
+      kbKeysEl.classList.toggle("hidden", !focused);
+    },
+  });
 
   gameOverlay = new MobileGameOverlay(gameEl, (ev, rel) => {
-    if (!sheetVisible && !kbVisible) peer?.sendInput(ev, rel);
+    if (!sheetVisible && !joystickMode?.isActive) peer?.sendInput(ev, rel);
   });
+
+  joystickMode = new PhoneJoystickMode(joyEl, stageEl, {
+    sendInput: (ev, rel) => peer?.sendInput(ev, rel),
+    setMediaPaused: (paused) => peer?.sendControl({ type: "media-pause", paused }),
+    releaseAllInput: () => peer?.sendControl({ type: "release-all-input" }),
+    setGamepadMode: (mode) => peer?.sendControl({ type: "gamepad-mode", mode }),
+    onActiveChange: (active) => {
+      if (active) {
+        if (sheetVisible) {
+          sheetVisible = false;
+          sheetEl.classList.add("hidden");
+          document.getElementById("btn-stream")?.classList.remove("active");
+        }
+        keyboard?.closeSoftKeyboard();
+        keyboard?.releaseAll();
+        if (gameOverlay?.isVisible) {
+          gameOverlay.toggle();
+          document.getElementById("btn-game-pad")?.classList.remove("active");
+        }
+        video.pause();
+        gamepadPoller?.stop();
+      } else {
+        if (video.srcObject) void video.play().catch(() => {});
+        gamepadPoller?.start();
+      }
+    },
+  });
+  joystickMode.setHostBackend(hostGamepadBackend);
 
   gamepadPoller = new WebGamepadPoller(
     (ev, rel) => peer?.sendInput(ev, rel),
-    () => authenticated && !sheetVisible && !kbVisible,
+    () => authenticated && !sheetVisible,
     (name) => {
       gamepadName = name;
       pillPad.classList.toggle("hidden", !gamepadName);
@@ -498,35 +618,40 @@ function mountSessionStage(): HTMLVideoElement {
     (snap) => {
       latestStats = snap;
       const pillNet = document.getElementById("pill-net");
-      if (pillNet) pillNet.textContent = snap.transportLabel;
+      if (pillNet) {
+        pillNet.textContent = snap.transportLabel;
+        pillNet.className = `bar-pill ${getTransportTone(snap.transport)}`;
+      }
       if (hudVisible) renderHudContent(hudEl);
     },
   );
   statsTracker.start();
 
-  // Desktop scancode keyboard
-  const held = new Set<string>();
-  window.onkeydown = (e) => {
-    if (!authenticated || kbVisible || sheetVisible || (e.target as Element)?.closest?.("button,input,select")) return;
-    held.add(e.code);
-    e.preventDefault();
-    peer?.sendInput({ type: "key", code: e.code, down: true }, true);
-  };
-  window.onkeyup = (e) => {
-    if (!held.delete(e.code) || !authenticated) return;
-    e.preventDefault();
-    peer?.sendInput({ type: "key", code: e.code, down: false }, true);
-  };
+  stageEvents = new AbortController();
+  document.addEventListener(
+    "pointerlockchange",
+    () => {
+      btnPlock.classList.toggle("active", document.pointerLockElement === video);
+    },
+    { signal: stageEvents.signal },
+  );
 
-  document.getElementById("btn-plock")!.onclick = () => {
-    if (sheetVisible || kbVisible) return;
+  btnPlock.onclick = () => {
+    if (sheetVisible) return;
+    keyboard?.closeSoftKeyboard();
     video.focus();
     pointer?.togglePointerLock();
   };
   document.getElementById("btn-game-pad")!.onclick = (e) => {
     const on = gameOverlay!.toggle();
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", on);
-    pointer?.setTouchMode(on ? "fps-camera" : "trackpad");
+    if (on) {
+      viewTransform?.reset();
+      keyboard?.closeSoftKeyboard();
+    }
+  };
+  document.getElementById("btn-joystick")!.onclick = () => {
+    void joystickMode?.enter();
   };
   document.getElementById("btn-hud")!.onclick = (e) => {
     hudVisible = !hudVisible;
@@ -536,36 +661,14 @@ function mountSessionStage(): HTMLVideoElement {
   };
   document.getElementById("btn-stream")!.onclick = (e) => {
     if (!sheetVisible) {
-      kbVisible = false;
-      kbForm.classList.add("hidden");
+      keyboard?.closeSoftKeyboard();
+      keyboard?.releaseAll();
       peer?.sendControl({ type: "release-all-input" });
-      held.clear();
     }
     sheetVisible = !sheetVisible;
     sheetEl.classList.toggle("hidden", !sheetVisible);
     (e.currentTarget as HTMLButtonElement).classList.toggle("active", sheetVisible);
     if (sheetVisible) renderSheetContent(sheetEl);
-  };
-  document.getElementById("btn-kb")!.onclick = () => {
-    if (sheetVisible) document.getElementById("btn-close-sheet")?.click();
-    if (!kbVisible) {
-      peer?.sendControl({ type: "release-all-input" });
-      held.clear();
-    }
-    kbVisible = !kbVisible;
-    kbForm.classList.toggle("hidden", !kbVisible);
-    if (kbVisible) kbInput.focus();
-  };
-  document.getElementById("btn-kb-close")!.onclick = () => {
-    kbVisible = false;
-    kbForm.classList.add("hidden");
-  };
-  kbForm.onsubmit = (e) => {
-    e.preventDefault();
-    if (kbInput.value) {
-      peer?.sendInput({ type: "text", text: kbInput.value }, true);
-      kbInput.value = "";
-    }
   };
   const btnFull = document.getElementById("btn-full");
   if (btnFull) {
@@ -593,6 +696,9 @@ function mountSessionStage(): HTMLVideoElement {
     gameOverlay.toggle();
     document.getElementById("btn-game-pad")!.classList.add("active");
   }
+  if (isDemo && urlParams.get("joystick") === "1") {
+    void joystickMode.enter({ steering: urlParams.get("wheel") === "1" });
+  }
 
   return video;
 }
@@ -600,15 +706,21 @@ function mountSessionStage(): HTMLVideoElement {
 let timeout: ReturnType<typeof setTimeout>;
 function stopSession(): void {
   clearTimeout(timeout);
-  authenticated = connected = kbVisible = sheetVisible = hudVisible = false;
+  authenticated = connected = sheetVisible = hudVisible = false;
   const previous = peer;
   peer = null;
   previous?.disconnect();
+  stageEvents?.abort();
+  stageEvents = null;
   pointer?.dispose();
+  keyboard?.detach();
+  keyboardMode?.destroy();
+  viewTransform?.destroy();
   statsTracker?.stop();
   gamepadPoller?.stop();
-  pointer = gameOverlay = statsTracker = gamepadPoller = null;
-  window.onkeydown = window.onkeyup = null;
+  joystickMode?.dispose();
+  pointer = keyboard = keyboardMode = viewTransform = gameOverlay = joystickMode = statsTracker = gamepadPoller = null;
+  hostGamepadBackend = "keyboard-mouse";
   drafts.delete("in-password");
   screens = [];
   blackoutState = null;
@@ -667,6 +779,19 @@ function startSession(opts: {
       videoEl.srcObject = stream;
       void videoEl.play().catch(() => {});
     },
+    onTransport: (transport: ConnectionTransport) => {
+      if (peer !== client) return;
+      latestStats = {
+        ...latestStats,
+        transport,
+        transportLabel: formatTransportLabel(transport),
+      };
+      const pillNet = document.getElementById("pill-net");
+      if (pillNet) {
+        pillNet.textContent = latestStats.transportLabel;
+        pillNet.className = `bar-pill ${getTransportTone(transport)}`;
+      }
+    },
     onControl: (msg: HostControlMessage) => {
       if (peer !== client) return;
       if (msg.type === "auth-result") {
@@ -678,10 +803,20 @@ function startSession(opts: {
           if (!opts.lanDirect && normalizedDeviceId) {
             saveRecentDevice(normalizedDeviceId, msg.capabilities?.hostName || normalizedDeviceId);
           }
+          if (msg.transport) {
+            latestStats = {
+              ...latestStats,
+              transport: msg.transport,
+              transportLabel: formatTransportLabel(msg.transport),
+            };
+          }
           if (msg.screens) screens = msg.screens;
           if (msg.activeScreenId) activeScreenId = msg.activeScreenId;
           if (msg.streamConfig) streamConfig = msg.streamConfig;
           if (msg.blackout) blackoutState = msg.blackout;
+          if (msg.capabilities?.gamepadBackend) {
+            hostGamepadBackend = msg.capabilities.gamepadBackend;
+          }
           peer?.applyPlayoutDelay(streamConfig.lowLatencyPlayout);
           if (!connected) {
             connected = true;
@@ -690,6 +825,8 @@ function startSession(opts: {
               videoEl.srcObject = pendingStream;
               void videoEl.play().catch(() => {});
             }
+          } else {
+            joystickMode?.setHostBackend(hostGamepadBackend);
           }
         } else {
           localStorage.removeItem(resumeKey);
@@ -709,6 +846,9 @@ function startSession(opts: {
         blackoutState = msg.state;
         const checkbox = document.querySelector<HTMLInputElement>("#sh-blackout");
         if (checkbox) checkbox.checked = msg.state.active;
+      } else if (msg.type === "gamepad-backend") {
+        hostGamepadBackend = msg.backend;
+        joystickMode?.setHostBackend(msg.backend);
       }
     },
     onDisconnect: (reason) => {
@@ -729,9 +869,13 @@ function startSession(opts: {
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (authenticated) {
-    peer?.sendControl({ type: "presence", visible: document.visibilityState === "visible" });
+  if (!authenticated) return;
+  const visible = document.visibilityState === "visible";
+  if (joystickMode?.isActive) {
+    joystickMode.onVisibilityChange(visible);
+    return;
   }
+  peer?.sendControl({ type: "presence", visible });
 });
 
 async function init(): Promise<void> {

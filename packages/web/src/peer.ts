@@ -2,9 +2,14 @@ import {
   DATA_CHANNEL_CONTROL,
   DATA_CHANNEL_INPUT_MOVE,
   DATA_CHANNEL_INPUT_STATE,
+  DEFAULT_STUN_SERVERS,
+  DIRECT_ICE_FALLBACK_MS,
+  SIGNAL_WS_CLOSE_CONNECTED,
+  classifyIceCandidatePair,
   encodeInput,
   normalizeDeviceId,
   type ClientControlMessage,
+  type ConnectionTransport,
   type HostControlMessage,
   type InputEvent,
   type SignalMessage,
@@ -26,6 +31,7 @@ export interface PeerCallbacks {
   onStream: (stream: MediaStream) => void;
   onControl: (msg: HostControlMessage) => void;
   onDisconnect: (reason?: string) => void;
+  onTransport?: (transport: ConnectionTransport) => void;
 }
 
 export class RemotePeerClient {
@@ -34,9 +40,14 @@ export class RemotePeerClient {
   private controlCh: RTCDataChannel | null = null;
   private moveCh: RTCDataChannel | null = null;
   private stateCh: RTCDataChannel | null = null;
+  private directFallbackTimer?: ReturnType<typeof setTimeout>;
   private lowLatencyPlayout = true;
   private closed = false;
+  private relayRequested = false;
+  private signalingClosedIntentionally = false;
+  private relayIceServers: RTCIceServer[] = DEFAULT_STUN_SERVERS;
   lanDirect = false;
+  transport: ConnectionTransport = "wan-p2p";
 
   constructor(private readonly callbacks: PeerCallbacks) {}
 
@@ -47,28 +58,15 @@ export class RemotePeerClient {
   async connect(opts: ConnectOptions): Promise<void> {
     this.disconnect();
     this.closed = false;
+    this.relayRequested = false;
+    this.signalingClosedIntentionally = false;
+    this.relayIceServers = DEFAULT_STUN_SERVERS;
     this.lanDirect = Boolean(opts.lanDirect);
+    this.transport = this.lanDirect ? "lan-direct" : "wan-p2p";
 
     const httpBase = opts.baseUrl.replace(/\/+$/, "");
     const wsBase = httpBase.replace(/^http/i, "ws");
     const normalizedId = opts.deviceId ? normalizeDeviceId(opts.deviceId) || opts.deviceId.trim() : "";
-
-    let iceServers: RTCIceServer[] = [];
-    if (!this.lanDirect) {
-      try {
-        const iceUrl = new URL(`${httpBase}/api/ice`);
-        if (normalizedId) iceUrl.searchParams.set("deviceId", normalizedId);
-        if (opts.accessToken) iceUrl.searchParams.set("token", opts.accessToken);
-        const res = await fetch(iceUrl);
-        if (res.ok) {
-          const data = (await res.json()) as { iceServers?: RTCIceServer[]; lanDirect?: boolean };
-          if (data.lanDirect) this.lanDirect = true;
-          iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
-        }
-      } catch {
-        iceServers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
-      }
-    }
 
     if (this.closed) return;
     const wsUrl = new URL(`${wsBase}/ws`);
@@ -76,12 +74,15 @@ export class RemotePeerClient {
     if (normalizedId) wsUrl.searchParams.set("deviceId", normalizedId);
     if (opts.accessToken) wsUrl.searchParams.set("token", opts.accessToken);
 
-    this.callbacks.onStatus("connecting", this.lanDirect ? "Yerel ağa doğrudan bağlanılıyor..." : "Bilgisayar aranıyor...");
+    this.callbacks.onStatus(
+      "connecting",
+      this.lanDirect ? "Yerel ağa doğrudan bağlanılıyor..." : "Bilgisayar aranıyor (doğrudan P2P)...",
+    );
     const ws = new WebSocket(wsUrl.toString());
     this.ws = ws;
 
     ws.onmessage = async (ev) => {
-      if (this.closed) return;
+      if (this.closed || this.ws !== ws) return;
       let msg: SignalMessage;
       try {
         msg = JSON.parse(String(ev.data)) as SignalMessage;
@@ -95,14 +96,27 @@ export class RemotePeerClient {
       }
 
       if (msg.type === "host-online") {
-        this.callbacks.onStatus("connecting", "Bilgisayar bulundu, doğrulama bekleniyor...");
+        this.callbacks.onStatus("connecting", "Bilgisayar bulundu, doğrudan bağlantı deneniyor...");
         return;
       }
 
       if (msg.type === "offer") {
         if (msg.lanDirect) this.lanDirect = true;
+        const iceServers = this.lanDirect
+          ? []
+          : msg.relayFallback
+            ? this.relayIceServers
+            : DEFAULT_STUN_SERVERS;
         try {
-          await this.handleOffer(msg.peerId, msg.sdp, iceServers, opts);
+          await this.handleOffer(
+            msg.peerId,
+            msg.sdp,
+            iceServers,
+            opts,
+            httpBase,
+            normalizedId,
+            Boolean(msg.relayFallback),
+          );
         } catch {
           if (!this.closed) this.callbacks.onDisconnect("Yayın bağlantısı kurulamadı.");
         }
@@ -115,14 +129,92 @@ export class RemotePeerClient {
     };
 
     ws.onerror = () => {
-      if (!this.closed && this.pc?.connectionState !== "connected") this.callbacks.onStatus("error", "Sinyal bağlantısı kurulamadı");
+      if (this.closed || this.ws !== ws || this.signalingClosedIntentionally) return;
+      if (this.pc?.connectionState !== "connected") {
+        this.callbacks.onStatus("error", "Sinyal bağlantısı kurulamadı");
+      }
     };
 
     ws.onclose = () => {
-      if (!this.closed && (!this.pc || this.pc.connectionState !== "connected")) {
+      if (this.closed || this.ws !== ws || this.signalingClosedIntentionally) return;
+      if (!this.pc || this.pc.connectionState !== "connected") {
         this.callbacks.onStatus("closed", "Bağlantı kapandı");
       }
     };
+  }
+
+  private async fetchRelayIceServers(
+    httpBase: string,
+    normalizedId: string,
+    accessToken?: string,
+  ): Promise<RTCIceServer[]> {
+    try {
+      const iceUrl = new URL(`${httpBase}/api/ice`);
+      if (normalizedId) iceUrl.searchParams.set("deviceId", normalizedId);
+      if (accessToken) iceUrl.searchParams.set("token", accessToken);
+      iceUrl.searchParams.set("relay", "1");
+      const res = await fetch(iceUrl);
+      if (res.ok) {
+        const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          return data.iceServers;
+        }
+      }
+    } catch {}
+    return DEFAULT_STUN_SERVERS;
+  }
+
+  private async triggerRelayFallback(
+    httpBase: string,
+    normalizedId: string,
+    opts: ConnectOptions,
+  ): Promise<void> {
+    if (this.closed || this.lanDirect || this.relayRequested) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.pc?.connectionState === "connected") return;
+
+    this.relayRequested = true;
+    clearTimeout(this.directFallbackTimer);
+    this.directFallbackTimer = undefined;
+
+    this.callbacks.onStatus("connecting", "Doğrudan bağlanılamadı, Cloudflare Relay deneniyor...");
+    this.relayIceServers = await this.fetchRelayIceServers(httpBase, normalizedId, opts.accessToken);
+    if (!this.closed && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "request-relay", reason: "direct-ice-timeout" }));
+    }
+  }
+
+  private async detectTransport(pc: RTCPeerConnection): Promise<void> {
+    if (this.closed || this.pc !== pc) return;
+    if (this.lanDirect) {
+      this.transport = "lan-direct";
+      this.callbacks.onTransport?.("lan-direct");
+      return;
+    }
+    try {
+      const report = await pc.getStats();
+      const candidates = new Map<string, { candidateType?: string; address?: string }>();
+      let selectedLocalId: string | undefined;
+      let selectedRemoteId: string | undefined;
+      let hasSelected = false;
+
+      report.forEach((s) => {
+        if (s.type === "local-candidate" || s.type === "remote-candidate") {
+          candidates.set(s.id, { candidateType: s.candidateType, address: s.address });
+        } else if (s.type === "candidate-pair" && s.state === "succeeded" && (s.nominated || !hasSelected)) {
+          hasSelected = true;
+          selectedLocalId = s.localCandidateId;
+          selectedRemoteId = s.remoteCandidateId;
+        }
+      });
+
+      if (!hasSelected || this.closed || this.pc !== pc) return;
+      const local = selectedLocalId ? candidates.get(selectedLocalId) : undefined;
+      const remote = selectedRemoteId ? candidates.get(selectedRemoteId) : undefined;
+      const next = classifyIceCandidatePair(local, remote, false);
+      this.transport = next;
+      this.callbacks.onTransport?.(next);
+    } catch {}
   }
 
   private async handleOffer(
@@ -130,9 +222,16 @@ export class RemotePeerClient {
     sdp: string,
     iceServers: RTCIceServer[],
     opts: ConnectOptions,
+    httpBase: string,
+    normalizedId: string,
+    isRelayFallback: boolean,
   ): Promise<void> {
+    clearTimeout(this.directFallbackTimer);
+    this.directFallbackTimer = undefined;
     if (this.pc) {
-      try { this.pc.close(); } catch {}
+      try {
+        this.pc.close();
+      } catch {}
     }
 
     const pc = new RTCPeerConnection({
@@ -159,8 +258,37 @@ export class RemotePeerClient {
 
     pc.onconnectionstatechange = () => {
       if (this.closed || this.pc !== pc) return;
-      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
-        this.callbacks.onStatus(pc.connectionState, "Bağlantı kesildi");
+      if (pc.connectionState === "connected") {
+        clearTimeout(this.directFallbackTimer);
+        this.directFallbackTimer = undefined;
+        // Close Cloudflare signaling WS once WebRTC P2P is up to avoid idle DO usage.
+        if (!this.lanDirect && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.signalingClosedIntentionally = true;
+          try {
+            this.ws.close(1000, SIGNAL_WS_CLOSE_CONNECTED);
+          } catch {}
+        }
+        void this.detectTransport(pc);
+      } else if (pc.connectionState === "failed") {
+        if (!this.lanDirect && !isRelayFallback && !this.relayRequested) {
+          void this.triggerRelayFallback(httpBase, normalizedId, opts);
+        } else {
+          this.callbacks.onStatus("failed", "Bağlantı kesildi");
+        }
+      } else if (pc.connectionState === "disconnected") {
+        this.callbacks.onStatus("disconnected", "Bağlantı kesildi");
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.closed || this.pc !== pc) return;
+      if (
+        pc.iceConnectionState === "failed" &&
+        !this.lanDirect &&
+        !isRelayFallback &&
+        !this.relayRequested
+      ) {
+        void this.triggerRelayFallback(httpBase, normalizedId, opts);
       }
     };
 
@@ -172,6 +300,8 @@ export class RemotePeerClient {
           if (!this.closed && this.pc === pc) this.callbacks.onDisconnect("Bağlantı kesildi");
         };
         ch.onopen = () => {
+          clearTimeout(this.directFallbackTimer);
+          this.directFallbackTimer = undefined;
           this.sendControl({
             type: "auth",
             password: opts.password,
@@ -182,7 +312,12 @@ export class RemotePeerClient {
         ch.onmessage = (m) => {
           if (!this.closed && this.pc === pc && typeof m.data === "string") {
             try {
-              this.callbacks.onControl(JSON.parse(m.data) as HostControlMessage);
+              const parsed = JSON.parse(m.data) as HostControlMessage;
+              if (parsed.type === "transport-update") {
+                this.transport = parsed.transport;
+                this.callbacks.onTransport?.(parsed.transport);
+              }
+              this.callbacks.onControl(parsed);
             } catch {}
           }
         };
@@ -196,7 +331,17 @@ export class RemotePeerClient {
     await pc.setRemoteDescription({ type: "offer", sdp });
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    this.ws?.send(JSON.stringify({ type: "answer", peerId, sdp: answer.sdp }));
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "answer", peerId, sdp: answer.sdp }));
+    }
+
+    if (!this.lanDirect && !isRelayFallback && !this.relayRequested) {
+      this.directFallbackTimer = setTimeout(() => {
+        if (!this.closed && this.pc === pc && pc.connectionState !== "connected") {
+          void this.triggerRelayFallback(httpBase, normalizedId, opts);
+        }
+      }, DIRECT_ICE_FALLBACK_MS);
+    }
   }
 
   applyPlayoutDelay(lowLatency: boolean): void {
@@ -231,9 +376,17 @@ export class RemotePeerClient {
 
   disconnect(): void {
     this.closed = true;
-    try { this.sendControl({ type: "disconnect" }); } catch {}
-    try { this.pc?.close(); } catch {}
-    try { this.ws?.close(); } catch {}
+    clearTimeout(this.directFallbackTimer);
+    this.directFallbackTimer = undefined;
+    try {
+      this.sendControl({ type: "disconnect" });
+    } catch {}
+    try {
+      this.pc?.close();
+    } catch {}
+    try {
+      this.ws?.close();
+    } catch {}
     this.pc = null;
     this.ws = null;
     this.controlCh = null;

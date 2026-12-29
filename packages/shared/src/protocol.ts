@@ -2,10 +2,23 @@
 
 export type Role = "host" | "client";
 
+export interface LanEndpointHint {
+  address: string;
+  port: number;
+}
+
 export type SignalMessage =
-  | { type: "offer"; peerId: string; sdp: string; lanDirect?: boolean }
+  | {
+      type: "offer";
+      peerId: string;
+      sdp: string;
+      lanDirect?: boolean;
+      relayFallback?: boolean;
+      lanHints?: LanEndpointHint[];
+    }
   | { type: "answer"; peerId: string; sdp: string }
   | { type: "candidate"; peerId: string; candidate: RTCIceCandidateInit }
+  | { type: "request-relay"; peerId?: string; reason?: string }
   | { type: "peer-joined"; peerId: string; lanDirect?: boolean }
   | { type: "peer-left"; peerId: string }
   | { type: "host-online" }

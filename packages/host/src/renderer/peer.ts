@@ -8,12 +8,14 @@ import {
   DATA_CHANNEL_INPUT_MOVE,
   DATA_CHANNEL_INPUT_STATE,
   DEFAULT_STREAM_CONFIG,
+  classifyIceCandidatePair,
   decodeInput,
   orderVideoCodecs,
   resolveStreamProfile,
   tuneAudioSdp,
   tuneVideoSdp,
   type ClientControlMessage,
+  type ConnectionTransport,
   type HostControlMessage,
   type SignalMessage,
   type StreamConfig,
@@ -22,9 +24,13 @@ import {
 interface PeerEntry {
   peerId: string;
   lanDirect: boolean;
+  transport: ConnectionTransport;
+  relayRequested: boolean;
   pc: RTCPeerConnection;
   controlChannel: RTCDataChannel | null;
   authenticated: boolean;
+  visible: boolean;
+  mediaPaused: boolean;
   videoSender: RTCRtpSender | null;
   audioSender: RTCRtpSender | null;
   videoTransceiver: RTCRtpTransceiver | null;
@@ -37,6 +43,10 @@ let sharedStream: MediaStream | null = null;
 let capturedFps = DEFAULT_STREAM_CONFIG.fps;
 let capturedAudio = DEFAULT_STREAM_CONFIG.audio;
 let currentConfig: StreamConfig = { ...DEFAULT_STREAM_CONFIG };
+
+function peerNeedsMedia(peer: PeerEntry): boolean {
+  return peer.authenticated && !peer.mediaPaused;
+}
 
 async function initConfig(): Promise<void> {
   try {
@@ -59,7 +69,7 @@ async function acquireCaptureStream(config: StreamConfig): Promise<MediaStream> 
     videoTrack.onended = () => {
       if (sharedStream === stream) {
         sharedStream = null;
-        if ([...peers.values()].some(p => p.authenticated)) {
+        if ([...peers.values()].some(peerNeedsMedia)) {
           void recaptureAndReplace(currentConfig);
         }
       }
@@ -94,7 +104,7 @@ async function ensureStream(config: StreamConfig): Promise<MediaStream> {
 }
 
 function stopSharedStreamIfIdle(): void {
-  if ([...peers.values()].some(p => p.authenticated) || !sharedStream) return;
+  if ([...peers.values()].some(peerNeedsMedia) || !sharedStream) return;
   for (const t of sharedStream.getTracks()) {
     try {
       t.stop();
@@ -112,7 +122,7 @@ function getSourceHeight(stream: MediaStream | null): number {
 async function applySenderParams(peer: PeerEntry, config: StreamConfig): Promise<void> {
   if (!peer.videoSender) return;
   const profile = resolveStreamProfile(config, {
-    transport: peer.lanDirect ? "lan-direct" : "wan-p2p",
+    transport: peer.transport,
     sourceHeight: getSourceHeight(sharedStream),
   });
 
@@ -131,6 +141,48 @@ async function applySenderParams(peer: PeerEntry, config: StreamConfig): Promise
   }
 }
 
+async function detectPeerTransport(peer: PeerEntry): Promise<void> {
+  if (peers.get(peer.peerId) !== peer) return;
+  if (peer.lanDirect) {
+    peer.transport = "lan-direct";
+    window.rc.updatePeerTransport(peer.peerId, "lan-direct");
+    return;
+  }
+
+  try {
+    const report = await peer.pc.getStats();
+    const candidates = new Map<string, { candidateType?: string; address?: string }>();
+    let selectedLocalId: string | undefined;
+    let selectedRemoteId: string | undefined;
+    let hasSelected = false;
+
+    report.forEach((s) => {
+      if (s.type === "local-candidate" || s.type === "remote-candidate") {
+        candidates.set(s.id, { candidateType: s.candidateType, address: s.address });
+      } else if (s.type === "candidate-pair" && s.state === "succeeded" && (s.nominated || !hasSelected)) {
+        hasSelected = true;
+        selectedLocalId = s.localCandidateId;
+        selectedRemoteId = s.remoteCandidateId;
+      }
+    });
+
+    if (!hasSelected || peers.get(peer.peerId) !== peer) return;
+    const local = selectedLocalId ? candidates.get(selectedLocalId) : undefined;
+    const remote = selectedRemoteId ? candidates.get(selectedRemoteId) : undefined;
+    const detected = classifyIceCandidatePair(local, remote, peer.lanDirect);
+
+    const changed = peer.transport !== detected;
+    peer.transport = detected;
+    window.rc.updatePeerTransport(peer.peerId, detected);
+    if (changed) {
+      await applySenderParams(peer, currentConfig);
+      if (peer.authenticated) {
+        sendControl(peer, { type: "transport-update", transport: detected });
+      }
+    }
+  } catch {}
+}
+
 async function recaptureAndReplace(config: StreamConfig): Promise<void> {
   const oldStream = sharedStream;
   try {
@@ -142,7 +194,7 @@ async function recaptureAndReplace(config: StreamConfig): Promise<void> {
     const nextAudio = nextStream.getAudioTracks()[0] ?? null;
 
     for (const peer of peers.values()) {
-      if (!peer.authenticated) continue;
+      if (!peerNeedsMedia(peer)) continue;
       if (peer.videoSender && nextVideo) {
         await peer.videoSender.replaceTrack(nextVideo).catch(() => {});
       }
@@ -225,6 +277,8 @@ function attachControlChannel(peer: PeerEntry, channel: RTCDataChannel): void {
       if (peers.get(peer.peerId) !== peer) return;
       if (res.type === "auth-result" && res.ok) {
         peer.authenticated = true;
+        await detectPeerTransport(peer);
+        res.transport = peer.transport;
         try {
           const stream = await ensureStream(currentConfig);
           if (peers.get(peer.peerId) !== peer) return stopSharedStreamIfIdle();
@@ -248,8 +302,9 @@ function attachControlChannel(peer: PeerEntry, channel: RTCDataChannel): void {
     }
 
     if (msg.type === "presence") {
+      peer.visible = msg.visible;
       // Pause video bitrate while phone screen is off / tab backgrounded
-      if (peer.videoSender) {
+      if (!peer.mediaPaused && peer.videoSender) {
         try {
           const params = peer.videoSender.getParameters();
           if (params.encodings?.[0]) {
@@ -257,6 +312,42 @@ function attachControlChannel(peer: PeerEntry, channel: RTCDataChannel): void {
             await peer.videoSender.setParameters(params);
           }
         } catch {}
+      }
+      return;
+    }
+
+    if (msg.type === "media-pause") {
+      peer.mediaPaused = msg.paused;
+      if (msg.paused) {
+        await Promise.all([
+          peer.videoSender?.replaceTrack(null).catch(() => {}),
+          peer.audioSender?.replaceTrack(null).catch(() => {}),
+        ]);
+        stopSharedStreamIfIdle();
+      } else {
+        try {
+          const stream = await ensureStream(currentConfig);
+          if (peers.get(peer.peerId) !== peer || peer.mediaPaused) {
+            stopSharedStreamIfIdle();
+            return;
+          }
+          await Promise.all([
+            peer.videoSender?.replaceTrack(stream.getVideoTracks()[0] ?? null).catch(() => {}),
+            peer.audioSender?.replaceTrack(stream.getAudioTracks()[0] ?? null).catch(() => {}),
+          ]);
+          await applySenderParams(peer, currentConfig);
+          if (peer.videoSender && !peer.visible) {
+            try {
+              const params = peer.videoSender.getParameters();
+              if (params.encodings?.[0]) {
+                params.encodings[0].active = false;
+                await peer.videoSender.setParameters(params);
+              }
+            } catch {}
+          }
+        } catch (err) {
+          console.error("[capture] resume media after media-pause failed:", err);
+        }
       }
       return;
     }
@@ -282,10 +373,15 @@ function closePeer(peerId: string): void {
   stopSharedStreamIfIdle();
 }
 
-async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
+async function startPeer(
+  peerId: string,
+  lanDirect: boolean,
+  includeRelay = false,
+): Promise<void> {
   closePeer(peerId);
 
-  const iceServers = await window.rc.getIceServers(lanDirect);
+  const iceServers = await window.rc.getIceServers(lanDirect, includeRelay);
+  const lanHints = !lanDirect && !includeRelay ? await window.rc.getLanHints().catch(() => []) : [];
   const pc = new RTCPeerConnection({
     iceServers,
     bundlePolicy: "max-bundle",
@@ -295,9 +391,13 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
   const peer: PeerEntry = {
     peerId,
     lanDirect,
+    transport: lanDirect ? "lan-direct" : includeRelay ? "relay" : "wan-p2p",
+    relayRequested: includeRelay,
     pc,
     controlChannel: null,
     authenticated: false,
+    visible: true,
+    mediaPaused: false,
     videoSender: null,
     audioSender: null,
     videoTransceiver: null,
@@ -317,8 +417,11 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
   };
 
   pc.onconnectionstatechange = () => {
+    if (peers.get(peerId) !== peer) return;
     const st = pc.connectionState;
-    if (peers.get(peerId) === peer && (st === "failed" || st === "closed")) {
+    if (st === "connected") {
+      void detectPeerTransport(peer);
+    } else if (st === "failed" || st === "closed") {
       closePeer(peerId);
     }
   };
@@ -358,7 +461,7 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
   peer.audioSender = pc.addTransceiver("audio", { direction: "sendonly", streams: [stream] }).sender;
 
   const profile = resolveStreamProfile(currentConfig, {
-    transport: lanDirect ? "lan-direct" : "wan-p2p",
+    transport: peer.transport,
     sourceHeight: getSourceHeight(sharedStream),
   });
 
@@ -382,15 +485,32 @@ async function startPeer(peerId: string, lanDirect: boolean): Promise<void> {
     peerId,
     sdp,
     lanDirect,
+    relayFallback: includeRelay || undefined,
+    lanHints: lanHints.length > 0 ? lanHints : undefined,
   });
 }
 
 async function handleSignal(peerId: string, lanDirect: boolean, msg: SignalMessage): Promise<void> {
   switch (msg.type) {
     case "peer-joined":
-      await startPeer(peerId, lanDirect);
+      await startPeer(peerId, lanDirect, false);
       break;
-    case "peer-left":
+    case "request-relay": {
+      const peer = peers.get(peerId);
+      if (peer && !peer.lanDirect && !peer.relayRequested) {
+        await startPeer(peerId, false, true);
+      }
+      break;
+    }
+    case "peer-left": {
+      const peer = peers.get(peerId);
+      // Ignore signaling WS close if WebRTC P2P is already established (client closed Cloudflare WS to save quota).
+      if (peer && (peer.authenticated || peer.pc.connectionState === "connected")) {
+        return;
+      }
+      closePeer(peerId);
+      break;
+    }
     case "bye":
       closePeer(peerId);
       break;
@@ -438,7 +558,7 @@ void initConfig().then(() => {
     if (cmd.type === "apply-stream") {
       void applyStreamConfigLive(cmd.config);
     } else if (cmd.type === "select-screen") {
-      if ([...peers.values()].some(p => p.authenticated)) void recaptureAndReplace(currentConfig);
+      if ([...peers.values()].some(peerNeedsMedia)) void recaptureAndReplace(currentConfig);
     } else if (cmd.type === "disconnect-peer") {
       closePeer(cmd.peerId);
     } else if (cmd.type === "disconnect-all") {

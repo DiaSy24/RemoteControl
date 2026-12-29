@@ -1,4 +1,4 @@
-import type { Role, SignalMessage } from "@remotecontrol/shared";
+import { SIGNAL_WS_CLOSE_CONNECTED, type Role, type SignalMessage } from "@remotecontrol/shared";
 
 interface Attachment {
   role: Role;
@@ -17,7 +17,10 @@ interface WolRecord {
  * deviceId and storing optional Wake-on-LAN metadata.
  */
 export class Room implements DurableObject {
-  constructor(private readonly state: DurableObjectState) {}
+  constructor(private readonly state: DurableObjectState) {
+    // Handle plain-text "ping" -> "pong" at the edge without waking the hibernating DO.
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
@@ -126,7 +129,7 @@ export class Room implements DurableObject {
     }
   }
 
-  async webSocketClose(ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket, code = 1000, reason = ""): Promise<void> {
     const att = ws.deserializeAttachment() as Attachment | null;
     if (!att) return;
 
@@ -138,6 +141,10 @@ export class Room implements DurableObject {
         }
       }
     } else {
+      // Client intentionally closed signaling WS after WebRTC P2P connected.
+      if (code === 1000 && reason === SIGNAL_WS_CLOSE_CONNECTED) {
+        return;
+      }
       for (const hostWs of this.state.getWebSockets("host")) {
         this.send(hostWs, { type: "peer-left", peerId: att.peerId });
       }

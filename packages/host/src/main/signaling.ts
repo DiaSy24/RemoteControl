@@ -5,7 +5,7 @@
  */
 
 import { WebSocket } from "ws";
-import { normalizeDeviceId, type SignalMessage } from "@remotecontrol/shared";
+import { DEFAULT_STUN_SERVERS, normalizeDeviceId, type SignalMessage } from "@remotecontrol/shared";
 
 export type WanStatus = "disabled" | "connecting" | "online" | "reconnecting" | "error";
 
@@ -24,8 +24,11 @@ export class WanSignalingClient {
   private signalUrl = "";
   private deviceId = "";
   private accessToken = "";
+  private readonly callbacks: WanSignalingCallbacks;
 
-  constructor(private readonly callbacks: WanSignalingCallbacks) {}
+  constructor(callbacks: WanSignalingCallbacks) {
+    this.callbacks = callbacks;
+  }
 
   configure(opts: { enabled: boolean; signalUrl: string; deviceId: string; accessToken: string }): void {
     this.stop();
@@ -66,19 +69,22 @@ export class WanSignalingClient {
     }
   }
 
-  async fetchIceServers(): Promise<RTCIceServer[]> {
-    if (!this.signalUrl) return [];
+  async fetchIceServers(includeRelay = false): Promise<RTCIceServer[]> {
+    if (!includeRelay || !this.signalUrl) return DEFAULT_STUN_SERVERS;
     try {
       const httpBase = this.signalUrl.replace(/^ws/i, "http");
       const url = new URL(`${httpBase}/api/ice`);
       if (this.deviceId) url.searchParams.set("deviceId", this.deviceId);
       if (this.accessToken) url.searchParams.set("token", this.accessToken);
+      url.searchParams.set("relay", "1");
       const res = await fetch(url);
-      if (!res.ok) return [];
+      if (!res.ok) return DEFAULT_STUN_SERVERS;
       const data = (await res.json()) as { iceServers?: RTCIceServer[] };
-      return Array.isArray(data.iceServers) ? data.iceServers : [];
+      return Array.isArray(data.iceServers) && data.iceServers.length > 0
+        ? data.iceServers
+        : DEFAULT_STUN_SERVERS;
     } catch {
-      return [];
+      return DEFAULT_STUN_SERVERS;
     }
   }
 
@@ -99,14 +105,22 @@ export class WanSignalingClient {
       if (this.ws !== ws) return;
       this.attempt = 0;
       this.callbacks.onStatus("online");
+      // Send plain-text "ping" matched by Cloudflare DO WebSocket auto-response
+      // so idle hosts stay connected with zero Durable Object wake-ups/billing.
       this.pingTimer = setInterval(() => {
-        this.send({ type: "ping", t: Date.now() });
-      }, 25_000);
+        if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send("ping");
+          } catch {}
+        }
+      }, 50_000);
     });
 
     ws.on("message", (raw) => {
+      const text = String(raw);
+      if (text === "pong") return;
       try {
-        const msg = JSON.parse(String(raw)) as SignalMessage;
+        const msg = JSON.parse(text) as SignalMessage;
         if (msg.type === "pong") return;
         this.callbacks.onMessage(msg);
       } catch {}

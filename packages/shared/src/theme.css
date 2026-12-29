@@ -2,13 +2,13 @@
 :root {
   color-scheme:light dark;
   --bg:#f5f6f8; --panel:#fff; --line:#dfe3e9; --ink:#1c222c; --muted:#616b7b;
-  --accent:#205dc9; --blue:#245fce; --tint:#e7efff; --danger:#b02b36; --ok:#178058;
+  --accent:#205dc9; --blue:#245fce; --tint:#e7efff; --danger:#b02b36; --ok:#178058; --warn:#b45309;
   font:14px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
   background:var(--bg); color:var(--ink); accent-color:var(--accent);
 }
 @media(prefers-color-scheme:dark) {
   :root { --bg:#15171b; --panel:#202329; --ink:#f1f3f7; --muted:#a8b0bf; --line:#363b44;
-    --accent:#90b7ff; --tint:#253753; --danger:#ff999f; --ok:#62cf9d }
+    --accent:#90b7ff; --tint:#253753; --danger:#ff999f; --ok:#62cf9d; --warn:#fbbf24 }
 }
 body,h1,h2,h3,p { margin:0 }
 button,input,select { font:inherit; color:inherit; min-width:0 }

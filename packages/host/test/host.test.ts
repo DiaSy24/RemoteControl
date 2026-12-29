@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { WebSocket } from "ws";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import http from "node:http";
+import { WebSocket, WebSocketServer } from "ws";
+import { DEFAULT_STUN_SERVERS } from "@remotecontrol/shared";
 import {
   CURRENT_CONFIG_VERSION,
   createDefaultConfig,
@@ -17,6 +20,7 @@ import {
 } from "../src/main/config.ts";
 import { parseDiscoveryBeacon } from "../src/main/lan-discovery.ts";
 import { LanServer } from "../src/main/lan-server.ts";
+import { WanSignalingClient } from "../src/main/signaling.ts";
 import { buildMagicPacket } from "../src/main/wol.ts";
 
 test("config scrypt secret hashing, password verification, and resume tokens", () => {
@@ -178,4 +182,100 @@ test("config enables WAN by default, migrates v1 configs, and never persists emb
     else process.env.RC_SIGNAL_URL = prevEnv;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("WanSignalingClient skips /api/ice for direct P2P and requests relay=1 only on TURN fallback", async () => {
+  const iceCalls: string[] = [];
+  const server = http.createServer((req, res) => {
+    iceCalls.push(req.url ?? "");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        iceServers: [{ urls: ["turn:turn.cloudflare.com:3478"], username: "u", credential: "c" }],
+      }),
+    );
+  });
+  const wss = new WebSocketServer({ server, path: "/ws" });
+  wss.on("connection", (ws) => {
+    ws.send("pong");
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const receivedMessages: unknown[] = [];
+  const client = new WanSignalingClient({
+    onStatus: () => {},
+    onMessage: (m) => receivedMessages.push(m),
+  });
+
+  try {
+    client.configure({
+      enabled: true,
+      signalUrl: `http://127.0.0.1:${port}`,
+      deviceId: "RC7X-94KP",
+      accessToken: "tok",
+    });
+
+    // Phase 1 (direct P2P): must return STUN locally without hitting /api/ice
+    const directIce = await client.fetchIceServers(false);
+    assert.deepEqual(directIce, DEFAULT_STUN_SERVERS);
+    assert.equal(iceCalls.length, 0);
+
+    // Phase 3 (TURN fallback): must hit /api/ice with relay=1
+    const relayIce = await client.fetchIceServers(true);
+    assert.equal(iceCalls.length, 1);
+    assert.ok(iceCalls[0].includes("/api/ice"));
+    assert.ok(iceCalls[0].includes("relay=1"));
+    assert.ok(iceCalls[0].includes("deviceId=RC7X-94KP"));
+    assert.equal(relayIce[0].username, "u");
+
+    // Plain-text "pong" from DO Hibernation auto-response must be ignored cleanly
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(receivedMessages.length, 0);
+  } finally {
+    client.stop();
+    wss.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("generated desktop, tray, and mobile PWA icons exist with valid headers and sizes", () => {
+  const testDir = dirname(fileURLToPath(import.meta.url));
+  const hostBuild = resolve(testDir, "../build");
+  const webPublic = resolve(testDir, "../../web/public");
+
+  const assertPng = (filePath: string, expectedSize: number) => {
+    assert.equal(existsSync(filePath), true, `Missing PNG: ${filePath}`);
+    const buf = readFileSync(filePath);
+    assert.deepEqual([...buf.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    assert.equal(buf.readUInt32BE(16), expectedSize, `Width mismatch for ${filePath}`);
+    assert.equal(buf.readUInt32BE(20), expectedSize, `Height mismatch for ${filePath}`);
+  };
+
+  const assertIco = (filePath: string, minFrames: number) => {
+    assert.equal(existsSync(filePath), true, `Missing ICO: ${filePath}`);
+    const buf = readFileSync(filePath);
+    assert.equal(buf.readUInt16LE(0), 0);
+    assert.equal(buf.readUInt16LE(2), 1);
+    assert.ok(buf.readUInt16LE(4) >= minFrames, `Expected >=${minFrames} ICO frames in ${filePath}`);
+  };
+
+  assertIco(join(hostBuild, "icon.ico"), 7);
+  assertPng(join(hostBuild, "icon.png"), 512);
+  assertPng(join(hostBuild, "tray-16.png"), 16);
+  assertPng(join(hostBuild, "tray-32.png"), 32);
+
+  assertIco(join(webPublic, "favicon.ico"), 3);
+  assertPng(join(webPublic, "favicon-32x32.png"), 32);
+  assertPng(join(webPublic, "apple-touch-icon.png"), 180);
+  assertPng(join(webPublic, "pwa-192x192.png"), 192);
+  assertPng(join(webPublic, "pwa-512x512.png"), 512);
+  assertPng(join(webPublic, "pwa-maskable-192x192.png"), 192);
+  assertPng(join(webPublic, "pwa-maskable-512x512.png"), 512);
+
+  const svg = readFileSync(join(webPublic, "icon.svg"), "utf-8");
+  assert.ok(svg.includes("#245fce"), "icon.svg must use brand blue #245fce");
+  assert.ok(svg.includes("M10 17H2V5h16v3"), "icon.svg must contain the devices glyph path");
 });

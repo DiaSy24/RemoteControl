@@ -5,6 +5,8 @@ import {
   STREAM_CODEC_OPTIONS,
   STREAM_FPS_OPTIONS,
   STREAM_SCALE_OPTIONS,
+  formatTransportLabel,
+  getTransportTone,
   normalizeDeviceId,
   type StreamCodec,
   type StreamContentMode,
@@ -18,7 +20,7 @@ type TabId = "overview" | "remote" | "stream" | "system";
 
 const appRoot = document.getElementById("app")!;
 let currentTab: TabId = "overview";
-let qrMode: "lan" | "wan" = "wan";
+let qrMode: "lan" | "wan" = "lan";
 let qrModeInitialized = false;
 let snapshot: DashboardSnapshot | null = null;
 let toastText = "";
@@ -40,6 +42,7 @@ function createMockSnapshot(): DashboardSnapshot {
     hostName: "GAMING-RIG-PC",
     initialPasswordHint: "K8M2PQ",
     lanEnabled: true,
+    lanDiscoveryEnabled: true,
     lanRunning: true,
     lanError: "",
     lanPort: 48210,
@@ -70,7 +73,7 @@ function createMockSnapshot(): DashboardSnapshot {
     autostart: true,
     startMinimized: false,
     connectedClients: [
-      { peerId: "lan-demo-1", label: "Pixel 9 Pro (LAN)", lanDirect: true, connectedAt: Date.now() - 45000 },
+      { peerId: "lan-demo-1", label: "Pixel 9 Pro (LAN)", lanDirect: true, transport: "lan-direct", connectedAt: Date.now() - 45000 },
     ],
     discoveredHosts: [
       {
@@ -139,25 +142,56 @@ function renderOverview(s: DashboardSnapshot): string {
       </div>
       <div class="qr-wrap">
         <div class="seg">
-          <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet (Telefon)</button>
           <button data-qr-mode="lan" class="${qrMode === "lan" ? "active" : ""}">Yerel ağ</button>
+          <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet</button>
         </div>
         ${
           url
             ? `<div class="qr-box">${renderQrSvg(url)}</div>
                ${
-                 qrMode === "wan"
-                   ? `<button class="address" title="Telefon bağlantısını kopyala" id="btn-copy-url">Telefon bağlantısını kopyala ${icon("copy")}</button>
-                      <div class="muted" style="text-align:center;font-size:12px">${escapeHtml(wanLabel)} · QR okutup şifreyi girin</div>`
-                   : `<button class="address" title="Adresi kopyala" id="btn-copy-url">${escapeHtml(url)} ${icon("copy")}</button>`
+                 qrMode === "lan"
+                   ? `<button class="address" title="Yerel ağ adresini kopyala" id="btn-copy-url">${escapeHtml(url)} ${icon("copy")}</button>
+                      <div class="muted" style="text-align:center;font-size:12px">Aynı Wi-Fi'de doğrudan bağlanır · Cloudflare kullanmaz</div>`
+                   : `<button class="address" title="İnternet bağlantısını kopyala" id="btn-copy-url">İnternet bağlantısını kopyala ${icon("copy")}</button>
+                      <div class="muted" style="text-align:center;font-size:12px">${escapeHtml(wanLabel)} · Doğrudan P2P öncelikli, gerekirse Cloudflare Relay</div>`
                }`
             : qrMode === "wan" && !s.wanEnabled
-              ? `<div class="muted" style="text-align:center">İnternet üzerinden uzaktan erişim kapalı.</div>
+              ? `<div class="muted" style="text-align:center">İnternet üzerinden uzaktan erişim kapalı (Sadece Yerel Ağ modu).</div>
                  <button class="btn primary sm" id="btn-enable-wan-quick">İnternet erişimini aç</button>`
-              : `<button data-nav="system">Ağ ayarlarını aç</button>`
+              : `<div class="muted" style="text-align:center">Yerel ağ sunucusu kapalı.</div>
+                 <button data-nav="system">Ağ ayarlarını aç</button>`
         }
       </div>
     </section>
+
+    <div class="net-split">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Yerel Ağ (LAN)</h2>
+          <span class="badge ${s.lanRunning ? "green" : ""}">${s.lanRunning ? "Aktif · 0 Bulut" : "Kapalı"}</span>
+        </div>
+        <div class="muted">
+          ${
+            s.lanRunning
+              ? `<span class="mono">${escapeHtml(s.lanUrl)}</span> · Aynı ağdaki cihazlar otomatik algılanır ve doğrudan bağlanır.`
+              : "Yerel ağ sunucusu devre dışı. Ayarlardan açabilirsiniz."
+          }
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">İnternet (Cloudflare)</h2>
+          <span class="badge ${s.wanStatus === "online" ? "cyan" : s.wanEnabled && s.wanConfigured ? "amber" : ""}">${escapeHtml(wanLabel)}</span>
+        </div>
+        <div class="muted">
+          ${
+            s.wanEnabled
+              ? "Beklemede sıfır kota (Hibernation). Önce doğrudan P2P denenir; Cloudflare Relay yalnızca gerektiğinde açılır."
+              : "Kapalı — yalnızca yerel ağ bağlantıları kabul edilir."
+          }
+        </div>
+      </div>
+    </div>
 
     <div>
       <div class="card">
@@ -171,15 +205,17 @@ function renderOverview(s: DashboardSnapshot): string {
         </div>
         ${
           s.connectedClients.length === 0
-            ? `<div class="muted">Henüz bağlı cihaz yok. Telefonunuzla bağlanmak için QR kodunu tarayın.</div>`
+            ? `<div class="muted">Henüz bağlı cihaz yok. Aynı Wi-Fi'de Yerel Ağ QR kodunu tarayarak sıfır bulutla bağlanabilirsiniz.</div>`
             : `<div class="list">
                 ${s.connectedClients
                   .map(
                     (c) => `
                   <div class="list-item">
                     <div>
-                      <div style="font-weight:600">${escapeHtml(c.label)}</div>
-                      <div class="muted">${c.lanDirect ? "Yerel ağ" : "İnternet"}</div>
+                      <div class="row">
+                        <strong style="font-weight:600">${escapeHtml(c.label)}</strong>
+                        <span class="badge ${getTransportTone(c.transport)}">${escapeHtml(formatTransportLabel(c.transport))}</span>
+                      </div>
                     </div>
                     <button class="btn danger sm" data-disconnect="${escapeHtml(c.peerId)}">Kes</button>
                   </div>`,
@@ -205,8 +241,8 @@ function renderRemote(s: DashboardSnapshot): string {
 
     <div class="card">
       <div class="card-head">
-        <h2 class="card-title">Yerel ağda (${s.discoveredHosts.length})</h2>
-
+        <h2 class="card-title">Yerel Ağda Bulunanlar (${s.discoveredHosts.length})</h2>
+        <span class="badge green">Doğrudan · 0 Bulut</span>
       </div>
       ${
         s.discoveredHosts.length === 0
@@ -219,7 +255,7 @@ function renderRemote(s: DashboardSnapshot): string {
                   <div>
                     <div class="row">
                       <strong>${escapeHtml(h.hostName)}</strong>
-                      <span class="badge green">LAN</span>
+                      <span class="badge green">Yerel Ağ</span>
                       <span class="badge cyan">${h.maxRefreshRate} Hz</span>
                     </div>
                     <div class="muted mono">${escapeHtml(h.address)}:${h.lanPort} • ${escapeHtml(h.deviceId)}</div>
@@ -237,8 +273,11 @@ function renderRemote(s: DashboardSnapshot): string {
 
     <div class="grid-2">
       <div class="card">
-        <h2 class="card-title">Cihaz kodu ile bağlan</h2>
-        <p class="muted" style="margin:0">Karşı bilgisayarın cihaz kodunu girin; aynı ağdaysa yerel ağdan, uzaktaysa internet üzerinden otomatik bağlanır.</p>
+        <div class="card-head">
+          <h2 class="card-title">Cihaz Kodu / İnternet ile Bağlan</h2>
+          <span class="badge cyan">Oto Yerel Ağ + Yedek</span>
+        </div>
+        <p class="muted" style="margin:0">Aynı yerel ağdaysa otomatik algılayıp sıfır bulutla bağlanır; dış ağda önce doğrudan P2P dener, yalnızca gerektiğinde Cloudflare Relay kullanır.</p>
         <div class="row">
           <div class="field" style="flex:1">
             <label>Cihaz Kodu</label>
@@ -254,8 +293,16 @@ function renderRemote(s: DashboardSnapshot): string {
           <button class="btn" id="btn-manual-save">Kaydet</button>
         </div>
         <details>
-          <summary style="cursor:pointer;font-size:13px;color:var(--muted)">Yerel IP / Wake-on-LAN seçenekleri</summary>
+          <summary style="cursor:pointer;font-size:13px;color:var(--muted)">Bağlantı yolu, Yerel IP ve Wake-on-LAN seçenekleri</summary>
           <div class="fields">
+            <div class="field">
+              <label>Bağlantı Tercihi</label>
+              <select id="manual-mode">
+                <option value="auto" selected>Otomatik (Önce Yerel Ağ, sonra Doğrudan P2P / Cloudflare)</option>
+                <option value="lan">Yalnızca Yerel Ağ (Cloudflare kullanma)</option>
+                <option value="wan">İnternet (Doğrudan P2P / Cloudflare)</option>
+              </select>
+            </div>
             <div class="row">
               <div class="field" style="flex:2">
                 <label>Yerel IP adresi</label>
@@ -285,8 +332,16 @@ function renderRemote(s: DashboardSnapshot): string {
                     (d) => `
                   <div class="list-item">
                     <div>
-                      <strong>${escapeHtml(d.name)}</strong>
-                      <div class="muted mono">${escapeHtml(d.deviceId || (d.lanAddress ? `${d.lanAddress}:${d.lanPort ?? 48210}` : ""))}</div>
+                      <div class="row">
+                        <strong>${escapeHtml(d.name)}</strong>
+                        ${d.lanAddress ? `<span class="badge green">LAN kayıtlı</span>` : ""}
+                        ${d.deviceId ? `<span class="badge cyan">İnternet yedekli</span>` : ""}
+                      </div>
+                      <div class="muted mono">${escapeHtml(
+                        [d.deviceId, d.lanAddress ? `${d.lanAddress}:${d.lanPort ?? 48210}` : ""]
+                          .filter(Boolean)
+                          .join(" • "),
+                      )}</div>
                     </div>
                     <div class="row">
                       ${d.mac ? `<button class="btn sm" data-wake="${escapeHtml(d.mac)}">WoL</button>` : ""}
@@ -509,22 +564,23 @@ function renderSystem(s: DashboardSnapshot): string {
     </div>
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">Ağ</h2>
-          <span class="badge ${s.wanStatus === "online" ? "green" : s.wanEnabled && s.wanConfigured ? "cyan" : ""}">${
-            s.wanStatus === "online"
-              ? "İnternet hazır"
-              : s.wanEnabled && s.wanConfigured
-                ? "Bağlanıyor…"
-                : "İnternet kapalı"
-          }</span>
+          <h2 class="card-title">Yerel Ağ (LAN)</h2>
+          <span class="badge ${s.lanRunning ? "green" : ""}">${s.lanRunning ? "Aktif · 0 Bulut" : "Kapalı"}</span>
         </div>
         ${s.lanError ? `<p class="error">${escapeHtml(s.lanError)}</p>` : ""}
         <div class="switch-row">
           <div>
-            <div>İnternet Üzerinden Uzaktan Erişim</div>
-            <div class="muted">Cihaz kodu ve telefon QR bağlantısı ile her yerden bağlanılmasını sağlar.</div>
+            <div>Yerel Ağ Sunucusu (Doğrudan Bağlantı)</div>
+            <div class="muted">Aynı Wi-Fi veya Ethernet'teki cihazlarla Cloudflare kullanmadan &lt;1 ms doğrudan bağlantı kurar.</div>
           </div>
-          <input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} />
+          <input type="checkbox" id="chk-lan-enabled" ${s.lanEnabled ? "checked" : ""} />
+        </div>
+        <div class="switch-row">
+          <div>
+            <div>Otomatik Yerel Ağ Keşfi (UDP)</div>
+            <div class="muted">Aynı ağdaki RemoteControl bilgisayarlarını otomatik algılar ve doğrudan bağlar.</div>
+          </div>
+          <input type="checkbox" id="chk-lan-discovery" ${s.lanDiscoveryEnabled ? "checked" : ""} ${s.lanEnabled ? "" : "disabled"} />
         </div>
         <div class="row">
           <div class="field" style="flex:1">
@@ -533,6 +589,31 @@ function renderSystem(s: DashboardSnapshot): string {
           </div>
           <button class="btn" id="btn-save-lan" style="margin-top:18px">Portu kaydet</button>
           <button class="btn" id="btn-firewall" style="margin-top:18px">Güvenlik Duvarı İzni</button>
+        </div>
+        ${
+          s.lanAddresses.length > 0
+            ? `<div class="muted">Aktif yerel IP adresleri: <span class="mono">${escapeHtml(s.lanAddresses.join(", "))}</span></div>`
+            : ""
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">İnternet Erişimi (Cloudflare)</h2>
+          <span class="badge ${s.wanStatus === "online" ? "cyan" : s.wanEnabled && s.wanConfigured ? "amber" : ""}">${
+            s.wanStatus === "online"
+              ? "Hazır · Beklemede"
+              : s.wanEnabled && s.wanConfigured
+                ? "Bağlanıyor…"
+                : "Kapalı (Sadece LAN)"
+          }</span>
+        </div>
+        <div class="switch-row">
+          <div>
+            <div>İnternet Üzerinden Uzaktan Erişim</div>
+            <div class="muted">Kapatırsanız uygulama yalnızca yerel ağda çalışır. Açıkken beklemede sıfır kota (Hibernation) kullanılır; doğrudan bağlantı (LAN/P2P) varsa Cloudflare Relay kullanılmaz.</div>
+          </div>
+          <input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} />
         </div>
       </div>
       <div class="card">
@@ -611,7 +692,7 @@ function render(): void {
   const old = appRoot.querySelector("main");
   const scroll = old?.scrollTop ?? 0;
   const focused = document.activeElement;
-  const fields = old?.querySelectorAll<HTMLInputElement>("input:not([type=range],[type=checkbox]), #chk-wan-enabled");
+  const fields = old?.querySelectorAll<HTMLInputElement>("input:not([type=range],[type=checkbox])");
   const selection = focused instanceof HTMLInputElement && focused.selectionStart !== null
     ? [focused.selectionStart, focused.selectionEnd!] as const : null;
   const expanded = old?.querySelector("details[open]");
@@ -748,6 +829,7 @@ function bindEvents(s: DashboardSnapshot): void {
         lanAddress: btn.dataset.connectLan,
         lanPort: Number(btn.dataset.connectPort || 48210),
         deviceId: btn.dataset.connectId,
+        connectMode: "auto",
       });
   });
 
@@ -761,12 +843,15 @@ function bindEvents(s: DashboardSnapshot): void {
   const readManual = () => {
     const rawCode = (document.getElementById("manual-code") as HTMLInputElement)?.value.trim() || "";
     const normalized = rawCode ? normalizeDeviceId(rawCode) : "";
+    const modeEl = document.getElementById("manual-mode") as HTMLSelectElement | null;
+    const connectMode = (modeEl?.value || "auto") as "auto" | "lan" | "wan";
     return {
       name: (document.getElementById("manual-name") as HTMLInputElement)?.value.trim() || normalized || "Uzak Bilgisayar",
       lanAddress: (document.getElementById("manual-ip") as HTMLInputElement)?.value.trim() || undefined,
       lanPort: Number((document.getElementById("manual-port") as HTMLInputElement)?.value || 48210),
       deviceId: normalized || undefined,
       rawCode,
+      connectMode,
       mac: (document.getElementById("manual-mac") as HTMLInputElement)?.value.trim() || undefined,
     };
   };
@@ -783,6 +868,7 @@ function bindEvents(s: DashboardSnapshot): void {
         lanAddress: t.lanAddress,
         lanPort: t.lanPort,
         deviceId: t.deviceId,
+        connectMode: t.connectMode,
       });
       if (res && !res.ok && res.error) showToast(res.error);
     };
@@ -816,6 +902,7 @@ function bindEvents(s: DashboardSnapshot): void {
         lanPort: dev.lanPort,
         deviceId: dev.deviceId,
         signalUrl: dev.signalUrl,
+        connectMode: "auto",
       });
       if (res && !res.ok && res.error) showToast(res.error);
     };
@@ -870,13 +957,47 @@ function bindEvents(s: DashboardSnapshot): void {
     chkLowLat.onchange = () => void api?.updateStreamConfig({ lowLatencyPlayout: chkLowLat.checked });
   }
 
+  const chkLanEnabled = document.getElementById("chk-lan-enabled") as HTMLInputElement | null;
+  if (chkLanEnabled) {
+    chkLanEnabled.onchange = async () => {
+      const res = await api?.setLanSettings({
+        enabled: chkLanEnabled.checked,
+        port: s.lanPort,
+        discoveryEnabled: s.lanDiscoveryEnabled,
+      });
+      showToast(
+        chkLanEnabled.checked
+          ? res?.ok
+            ? "Yerel ağ sunucusu açıldı"
+            : res?.error || "Yerel ağ başlatılamadı"
+          : "Yerel ağ sunucusu kapatıldı",
+      );
+    };
+  }
+
+  const chkLanDiscovery = document.getElementById("chk-lan-discovery") as HTMLInputElement | null;
+  if (chkLanDiscovery) {
+    chkLanDiscovery.onchange = async () => {
+      await api?.setLanSettings({
+        enabled: s.lanEnabled,
+        port: s.lanPort,
+        discoveryEnabled: chkLanDiscovery.checked,
+      });
+      showToast(chkLanDiscovery.checked ? "Otomatik yerel ağ keşfi açıldı" : "Otomatik yerel ağ keşfi kapatıldı");
+    };
+  }
+
   const btnSaveLan = document.getElementById("btn-save-lan");
   if (btnSaveLan) {
     btnSaveLan.onclick = async () => {
       const port = Number((document.getElementById("input-lan-port") as HTMLInputElement).value);
       if (!Number.isInteger(port) || port < 1024 || port > 65535) return showToast("1024 ile 65535 arasında bir port girin.");
-      const result = await api?.setLanSettings({ enabled: true, port, discoveryEnabled: true });
-      showToast(result?.ok ? "Yerel ağ hazır" : result?.error || "Yerel ağ başlatılamadı");
+      const result = await api?.setLanSettings({
+        enabled: s.lanEnabled,
+        port,
+        discoveryEnabled: s.lanDiscoveryEnabled,
+      });
+      showToast(result?.ok ? "Yerel ağ portu güncellendi" : result?.error || "Yerel ağ başlatılamadı");
     };
   }
 
@@ -953,7 +1074,11 @@ async function boot(): Promise<void> {
   if (window.rc) {
     snapshot = await window.rc.getSnapshot();
     if (!qrModeInitialized && snapshot) {
-      qrMode = snapshot.wanConfigured && snapshot.wanEnabled ? "wan" : "lan";
+      qrMode = snapshot.lanRunning
+        ? "lan"
+        : snapshot.wanConfigured && snapshot.wanEnabled
+          ? "wan"
+          : "lan";
       qrModeInitialized = true;
     }
     window.rc.onSnapshot((next) => {

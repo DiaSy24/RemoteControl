@@ -1,4 +1,11 @@
+import {
+  classifyIceCandidatePair,
+  formatTransportLabel,
+  type ConnectionTransport,
+} from "@remotecontrol/shared";
+
 export interface TelemetrySnapshot {
+  transport: ConnectionTransport;
   transportLabel: string;
   renderFps: number;
   targetFps: number;
@@ -71,7 +78,10 @@ export class StreamStatsTracker {
       let packetLossPct = 0;
       let droppedFrames = 0;
       let codec = "H264";
-      let transportLabel = meta.lanDirect ? "Yerel ağ" : "İnternet";
+      let transport: ConnectionTransport = meta.lanDirect ? "lan-direct" : "wan-p2p";
+      let selectedLocalId: string | undefined;
+      let selectedRemoteId: string | undefined;
+      let hasSelected = false;
 
       const codecs = new Map<string, string>();
       const candidates = new Map<string, { candidateType?: string; address?: string }>();
@@ -103,19 +113,23 @@ export class StreamStatsTracker {
             this.renderFps = Math.round(s.framesPerSecond);
           }
         }
-        if (s.type === "candidate-pair" && s.state === "succeeded") {
+        if (s.type === "candidate-pair" && s.state === "succeeded" && (s.nominated || !hasSelected)) {
           if (typeof s.currentRoundTripTime === "number") rttMs = s.currentRoundTripTime * 1000;
-          const remote = candidates.get(s.remoteCandidateId);
-          if (!meta.lanDirect) {
-            if (remote?.candidateType === "relay") transportLabel = "Relay (TURN)";
-            else if (remote?.candidateType === "host") transportLabel = "LAN P2P";
-            else transportLabel = "İnternet";
-          }
+          hasSelected = true;
+          selectedLocalId = s.localCandidateId;
+          selectedRemoteId = s.remoteCandidateId;
         }
       });
 
+      if (hasSelected) {
+        const local = selectedLocalId ? candidates.get(selectedLocalId) : undefined;
+        const remote = selectedRemoteId ? candidates.get(selectedRemoteId) : undefined;
+        transport = classifyIceCandidatePair(local, remote, meta.lanDirect);
+      }
+
       this.onUpdate({
-        transportLabel,
+        transport,
+        transportLabel: formatTransportLabel(transport),
         renderFps: this.renderFps,
         targetFps: meta.targetFps,
         bitrateMbps,

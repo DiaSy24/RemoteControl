@@ -1,5 +1,6 @@
 import { BrowserWindow } from "electron";
 import { join } from "node:path";
+import { getWindowIconPath } from "./icon.js";
 
 export interface ViewerTarget {
   name: string;
@@ -9,6 +10,7 @@ export interface ViewerTarget {
   signalUrl?: string;
   accessToken?: string;
   password?: string;
+  connectMode?: "auto" | "lan" | "wan";
 }
 
 const openViewers = new Set<BrowserWindow>();
@@ -24,6 +26,7 @@ export function openViewerWindow(
     minWidth: 720,
     minHeight: 450,
     title: `RemoteControl — ${target.name}`,
+    icon: getWindowIconPath(),
     backgroundColor: "#060910",
     autoHideMenuBar: true,
     webPreferences: {
@@ -45,6 +48,7 @@ export function openViewerWindow(
   if (target.signalUrl) params.set("signalUrl", target.signalUrl);
   if (target.accessToken) params.set("accessToken", target.accessToken);
   if (target.password) params.set("password", target.password);
+  if (target.connectMode) params.set("connectMode", target.connectMode);
 
   const devUrl = process.env["ELECTRON_RENDERER_URL"];
   if (devUrl) {

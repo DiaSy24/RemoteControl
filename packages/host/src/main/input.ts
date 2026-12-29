@@ -34,6 +34,9 @@ function mapButton(code: MouseButtonCode): Win32MouseButton {
 export class InputInjector {
   private heldKeys = new Set<string>();
   private heldButtons = new Set<Win32MouseButton>();
+  /** Sub-pixel accumulators so slow relative camera turns are never lost to truncation. */
+  private relRemX = 0;
+  private relRemY = 0;
 
   constructor(private readonly getActiveScreenId: () => string) {}
 
@@ -49,7 +52,14 @@ export class InputInjector {
         break;
       }
       case "mouse-move-relative": {
-        sendMouseMoveRelative(event.dx, event.dy);
+        if (!Number.isFinite(event.dx) || !Number.isFinite(event.dy)) break;
+        this.relRemX += event.dx;
+        this.relRemY += event.dy;
+        const mx = Math.trunc(this.relRemX);
+        const my = Math.trunc(this.relRemY);
+        this.relRemX -= mx;
+        this.relRemY -= my;
+        if (mx !== 0 || my !== 0) sendMouseMoveRelative(mx, my);
         break;
       }
       case "mouse-button": {
@@ -103,6 +113,8 @@ export class InputInjector {
       if (entry) sendKeyScan(entry.scan, entry.extended, false);
     }
     this.heldKeys.clear();
+    this.relRemX = 0;
+    this.relRemY = 0;
   }
 
   /** Releases tracked keys plus all common modifiers in case OS state drifted. */

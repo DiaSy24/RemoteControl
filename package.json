@@ -17,9 +17,10 @@
     "build:host": "npm -w @remotecontrol/host run build",
     "build:all": "npm run build:web && npm run build:host",
     "dist:win": "npm run build:web && npm -w @remotecontrol/host run build:win",
+    "generate:icons": "node scripts/generate-icons.mjs",
     "release": "node scripts/release.mjs",
     "typecheck": "npm -w @remotecontrol/shared run typecheck && npm -w @remotecontrol/signal run typecheck && npm -w @remotecontrol/web run typecheck && npm -w @remotecontrol/host run typecheck",
-    "test": "npm -w @remotecontrol/shared run test && npm -w @remotecontrol/host run test"
+    "test": "npm -w @remotecontrol/shared run test && npm -w @remotecontrol/web run test && npm -w @remotecontrol/host run test"
   },
   "allowScripts": {
     "electron@43.7.9": true,

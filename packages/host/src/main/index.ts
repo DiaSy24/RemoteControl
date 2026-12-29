@@ -13,13 +13,16 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   DEFAULT_DISCOVERY_PORT,
+  DEFAULT_STUN_SERVERS,
   normalizeDeviceId,
   sanitizeStreamConfig,
   type ClientControlMessage,
+  type ConnectionTransport,
   type DiscoveredHost,
   type HostCapabilities,
   type HostControlMessage,
   type InputEvent,
+  type LanEndpointHint,
   type SignalMessage,
   type StreamConfig,
 } from "@remotecontrol/shared";
@@ -39,6 +42,7 @@ import {
 } from "./config.js";
 import { effectiveScreenId, listScreens } from "./displays.js";
 import { GamepadInjector } from "./gamepad.js";
+import { getWindowIconPath } from "./icon.js";
 import { InputGuard } from "./input-guard.js";
 import { InputInjector } from "./input.js";
 import { LanDiscovery } from "./lan-discovery.js";
@@ -60,12 +64,21 @@ import { sendLocalWakeOnLan } from "./wol.js";
 // CRITICAL: Disable Windows Graphics Capture (WGC) so Electron 43 uses DXGI
 // Desktop Duplication — works seamlessly with elevated windows and delivers
 // low-latency 60–120 FPS capture without E_ACCESSDENIED.
-app.commandLine.appendSwitch("disable-features", "AllowWgcScreenCapturer");
+// Also disable WebRtcHideLocalIpsWithMdns so Host emits its real LAN IPv4
+// host candidate, allowing same-Wi-Fi phones/browsers to connect via direct
+// LAN P2P (zero Cloudflare TURN) without needing mDNS or mic permissions.
+app.commandLine.appendSwitch(
+  "disable-features",
+  "AllowWgcScreenCapturer,WebRtcHideLocalIpsWithMdns",
+);
 app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
 app.commandLine.appendSwitch("enable-gpu-rasterization");
 
 // Ensure complete isolation from any other Electron app (like RemotePlay).
 app.setName("RemoteControl");
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.remotecontrol.app");
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -76,6 +89,7 @@ interface ConnectedPeer {
   peerId: string;
   label: string;
   lanDirect: boolean;
+  transport: ConnectionTransport;
   connectedAt: number;
 }
 
@@ -124,8 +138,15 @@ function getCapabilities(lanDirect = true): HostCapabilities {
     lanDirect,
     hostName: cfg.hostName,
     lanAddress: addrs[0],
+    lanAddresses: addrs,
     lanPort: lanServer?.port || cfg.lan.port,
   };
+}
+
+function getLanHints(): LanEndpointHint[] {
+  const port = lanServer?.port;
+  if (!port) return [];
+  return getLocalLanAddresses().map((address) => ({ address, port }));
 }
 
 function buildSnapshot() {
@@ -149,6 +170,7 @@ function buildSnapshot() {
     hostName: cfg.hostName,
     initialPasswordHint: cfg.initialPasswordHint,
     lanEnabled: cfg.lan.enabled,
+    lanDiscoveryEnabled: cfg.lan.discoveryEnabled,
     lanRunning,
     lanError,
     lanPort,
@@ -251,6 +273,7 @@ function openDashboardWindow(): void {
     minWidth: 860,
     minHeight: 600,
     title: "RemoteControl",
+    icon: getWindowIconPath(),
     backgroundColor: "#070b13",
     autoHideMenuBar: true,
     webPreferences: {
@@ -533,14 +556,22 @@ function registerIpc(): void {
 
   ipcMain.handle("rc:open-viewer", (_e, target) => {
     const cfg = loadConfig();
+    const connectMode: "auto" | "lan" | "wan" =
+      target.connectMode === "lan" || target.connectMode === "wan" ? target.connectMode : "auto";
     const normalizedId = target.deviceId ? normalizeDeviceId(target.deviceId) : "";
-    let resolved = { ...target, deviceId: normalizedId || target.deviceId };
+    let resolved = { ...target, deviceId: normalizedId || target.deviceId, connectMode };
 
-    // Smart hybrid routing: if the target deviceId is already on the same LAN, use LAN direct (<1 ms).
-    if (!resolved.lanAddress && normalizedId) {
-      const lanMatch = discoveredHosts.find(
-        (h) => normalizeDeviceId(h.deviceId) === normalizedId,
-      );
+    // Smart hybrid routing:
+    // 1. Unless user explicitly forced WAN, resolve the best known LAN address
+    //    (live UDP discovery takes priority, then explicit target IP, then saved device IP).
+    if (connectMode !== "wan") {
+      const lanMatch = normalizedId
+        ? discoveredHosts.find((h) => normalizeDeviceId(h.deviceId) === normalizedId)
+        : undefined;
+      const savedMatch = normalizedId
+        ? cfg.savedDevices.find((d) => d.deviceId && normalizeDeviceId(d.deviceId) === normalizedId)
+        : undefined;
+
       if (lanMatch) {
         resolved = {
           ...resolved,
@@ -551,24 +582,65 @@ function registerIpc(): void {
           lanAddress: lanMatch.address,
           lanPort: lanMatch.lanPort,
         };
+      } else if (!resolved.lanAddress && savedMatch?.lanAddress) {
+        resolved = {
+          ...resolved,
+          lanAddress: savedMatch.lanAddress,
+          lanPort: savedMatch.lanPort ?? resolved.lanPort,
+        };
+      }
+    } else {
+      resolved = { ...resolved, lanAddress: undefined, lanPort: undefined };
+    }
+
+    // 2. Always attach WAN fallback credentials in "auto" and "wan" modes when deviceId is known,
+    //    so if a saved LAN IP is unreachable (e.g. outside home), the Viewer seamlessly falls back.
+    if (connectMode !== "lan") {
+      const signalUrl = resolved.signalUrl || resolveEffectiveSignalUrl(cfg);
+      if (signalUrl && resolved.deviceId) {
+        resolved = {
+          ...resolved,
+          signalUrl,
+          accessToken: resolved.accessToken || cfg.wan.accessToken || undefined,
+        };
       }
     }
 
-    if (!resolved.lanAddress) {
-      const signalUrl = resolved.signalUrl || resolveEffectiveSignalUrl(cfg);
-      if (!signalUrl) {
-        return { ok: false, error: "İnternet bağlantı servisi bu derlemede yapılandırılmamış." };
-      }
-      resolved = {
-        ...resolved,
-        signalUrl,
-        accessToken: resolved.accessToken || cfg.wan.accessToken || undefined,
+    if (!resolved.lanAddress && (!resolved.signalUrl || !resolved.deviceId)) {
+      return {
+        ok: false,
+        error:
+          connectMode === "lan"
+            ? "Yerel ağ adresi bulunamadı."
+            : "İnternet bağlantı servisi bu derlemede yapılandırılmamış.",
       };
     }
 
     openViewerWindow(resolved, PRELOAD_PATH, RENDERER_DIR);
     return { ok: true };
   });
+
+  ipcMain.handle(
+    "rc:update-saved-device-lan",
+    (_e, { deviceId, lanAddress, lanPort }: { deviceId: string; lanAddress: string; lanPort: number }) => {
+      const norm = normalizeDeviceId(deviceId);
+      if (!norm || !lanAddress || !lanPort) return;
+      let changed = false;
+      updateConfig((c) => {
+        for (const d of c.savedDevices) {
+          if (d.deviceId && normalizeDeviceId(d.deviceId) === norm) {
+            if (d.lanAddress !== lanAddress || d.lanPort !== lanPort) {
+              d.lanAddress = lanAddress;
+              d.lanPort = lanPort;
+              d.lastConnectedAt = Date.now();
+              changed = true;
+            }
+          }
+        }
+      });
+      if (changed) pushSnapshot();
+    },
+  );
 
   ipcMain.handle("rc:save-device", (_e, device) => {
     updateConfig((c) => {
@@ -612,12 +684,26 @@ function registerIpc(): void {
     }
   });
 
-  ipcMain.handle("rc:get-ice-servers", async (_e, lanDirect: boolean) => {
+  ipcMain.handle("rc:get-ice-servers", async (_e, lanDirect: boolean, includeRelay = false) => {
     if (lanDirect) return [];
-    const fromWorker = await wanClient?.fetchIceServers();
+    if (!includeRelay) return DEFAULT_STUN_SERVERS;
+    const fromWorker = await wanClient?.fetchIceServers(true);
     if (fromWorker && fromWorker.length > 0) return fromWorker;
-    return [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+    return DEFAULT_STUN_SERVERS;
   });
+
+  ipcMain.handle("rc:get-lan-hints", () => getLanHints());
+
+  ipcMain.on(
+    "rc:peer-transport",
+    (_e, { peerId, transport }: { peerId: string; transport: ConnectionTransport }) => {
+      const peer = connectedPeers.get(peerId);
+      if (!peer || peer.transport === transport) return;
+      peer.transport = transport;
+      peer.lanDirect = transport === "lan-direct";
+      pushSnapshot();
+    },
+  );
 
   ipcMain.handle(
     "rc:auth-peer",
@@ -639,7 +725,14 @@ function registerIpc(): void {
 
       const label = msg.clientName?.trim() || (lanDirect ? "LAN İstemci" : "Uzak İstemci");
       const resumeToken = okByToken ? msg.resumeToken : issueResumeToken(label, cfg);
-      connectedPeers.set(peerId, { peerId, label, lanDirect, connectedAt: Date.now() });
+      const initialTransport: ConnectionTransport = lanDirect ? "lan-direct" : "wan-p2p";
+      connectedPeers.set(peerId, {
+        peerId,
+        label,
+        lanDirect,
+        transport: initialTransport,
+        connectedAt: Date.now(),
+      });
       onPeerCountChanged();
 
       return {
@@ -651,7 +744,7 @@ function registerIpc(): void {
         streamConfig: cfg.stream,
         capabilities: getCapabilities(lanDirect),
         blackout: blackout.getState(),
-        transport: lanDirect ? "lan-direct" : "wan-p2p",
+        transport: initialTransport,
       };
     },
   );
@@ -698,9 +791,9 @@ function registerIpc(): void {
           return null;
         }
         case "gamepad-mode": {
-          gamepadInjector.setMode(msg.mode);
+          const backend = gamepadInjector.setMode(msg.mode);
           pushSnapshot();
-          return null;
+          return { type: "gamepad-backend", backend };
         }
         case "release-all-input": {
           inputInjector.forceReleaseAll();

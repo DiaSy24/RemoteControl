@@ -1,0 +1,121 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { GamepadButtonMask } from "@remotecontrol/shared";
+import {
+  BUILTIN_PROFILES,
+  FULL_XBOX_CONTROLS,
+  addAllXboxControls,
+  addControlToList,
+  clampPosition,
+  createCustomProfile,
+  createDefaultStore,
+  deleteCustomProfile,
+  removeControlFromList,
+  resizeControl,
+} from "../src/joystick-layout.ts";
+import {
+  DEFAULT_STEERING_CONFIG,
+  computeRawSteeringDeg,
+  computeSteeringAngle,
+  mapSteeringToAxis,
+} from "../src/steering-gyro.ts";
+
+test("steering gyro computes landscape-primary (90°) and landscape-secondary (270°) signs", () => {
+  assert.ok(Math.abs(computeRawSteeringDeg(30, 90) - 30) < 0.01);
+  assert.ok(Math.abs(computeRawSteeringDeg(-25, 90) - -25) < 0.01);
+  // Flipping phone 180° to landscape-secondary (270°) reverses raw beta sign so right turn stays positive
+  assert.ok(Math.abs(computeRawSteeringDeg(-30, 270) - 30) < 0.01);
+  assert.ok(Math.abs(computeRawSteeringDeg(25, 270) - -25) < 0.01);
+});
+
+test("steering gyro stays continuous when phone tilts past vertical (beta > 90°)", () => {
+  // Beta crossing 90° (e.g. 150° corresponds to 30° elevation on opposite side of vertical)
+  const near = computeRawSteeringDeg(30, 90);
+  const pastVertical = computeRawSteeringDeg(150, 90);
+  assert.ok(Math.abs(near - pastVertical) < 0.01);
+});
+
+test("steering gyro calibration offset, invert, deadzone, and axis clamping", () => {
+  const centered = computeSteeringAngle(10, 90, 10, false);
+  assert.ok(Math.abs(centered) < 0.01);
+
+  const inverted = computeSteeringAngle(35, 90, 5, true);
+  assert.ok(Math.abs(inverted - -30) < 0.01);
+
+  // Inside deadzone -> exact 0
+  assert.deepEqual(mapSteeringToAxis(2.5, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
+  assert.deepEqual(mapSteeringToAxis(-3, DEFAULT_STEERING_CONFIG), { norm: 0, axis: 0 });
+
+  // Beyond maxAngleDeg -> clamped to full ±32767
+  const fullRight = mapSteeringToAxis(85, DEFAULT_STEERING_CONFIG);
+  assert.equal(fullRight.norm, 1);
+  assert.equal(fullRight.axis, 32767);
+
+  const fullLeft = mapSteeringToAxis(-85, DEFAULT_STEERING_CONFIG);
+  assert.equal(fullLeft.norm, -1);
+  assert.equal(fullLeft.axis, -32767);
+
+  // Mid angle -> monotonic partial deflection
+  const half = mapSteeringToAxis(29, { maxAngleDeg: 55, deadzoneDeg: 3, linearity: 1 });
+  assert.ok(half.norm > 0.45 && half.norm < 0.55);
+});
+
+test("joystick layout addAllXboxControls adds missing Xbox buttons without duplicating existing ones", () => {
+  const fromEmpty = addAllXboxControls([]);
+  assert.equal(fromEmpty.length, FULL_XBOX_CONTROLS.length);
+
+  // Running again on full set adds zero duplicates
+  const idempotent = addAllXboxControls(fromEmpty);
+  assert.equal(idempotent.length, FULL_XBOX_CONTROLS.length);
+
+  // Starting from steering wheel (which already has LT/RT pedals + A/X/Y/LB/RB/Start/Back)
+  const wheelProfile = BUILTIN_PROFILES.find((p) => p.id === "steering-wheel")!;
+  const expanded = addAllXboxControls(wheelProfile.controls);
+  // Existing LT/RT pedals should not be duplicated with pill LT/RT
+  const rtControls = expanded.filter((c) => c.kind === "gamepad-trigger" && c.trigger === "rt");
+  assert.equal(rtControls.length, 1);
+  // Missing sticks, D-Pad, B, L3, R3, Guide must now be present
+  assert.ok(expanded.some((c) => c.kind === "gamepad-stick" && c.stick === "left"));
+  assert.ok(expanded.some((c) => c.kind === "gamepad-stick" && c.stick === "right"));
+  assert.ok(expanded.some((c) => c.kind === "gamepad-dpad"));
+  assert.ok(expanded.some((c) => c.buttonMask === GamepadButtonMask.B));
+  assert.ok(expanded.some((c) => c.buttonMask === GamepadButtonMask.Guide));
+});
+
+test("joystick layout add/remove/resize/clamp and custom profile management", () => {
+  const { controls: c1, added } = addControlToList([], {
+    label: "H",
+    kind: "key",
+    keyCode: "KeyH",
+    x: 150,
+    y: -10,
+    w: 50,
+    h: 50,
+    shape: "circle",
+  });
+  assert.equal(c1.length, 1);
+  assert.deepEqual(clampPosition(added.x, added.y), { x: 96, y: 8 });
+
+  const resized = resizeControl(added, 20);
+  assert.equal(resized.w, 70);
+  assert.equal(resized.h, 70);
+
+  const afterRemove = removeControlFromList(c1, added.id);
+  assert.equal(afterRemove.length, 0);
+
+  // Profiles: create custom, cannot delete builtin, can delete custom
+  let store = createDefaultStore();
+  const initialCount = store.profiles.length;
+  store = createCustomProfile(store, "ETS2 Özel", store.profiles[1]);
+  assert.equal(store.profiles.length, initialCount + 1);
+  const customId = store.activeProfileId;
+
+  // Builtin deletion is ignored
+  const afterBuiltinDel = deleteCustomProfile(store, "full-xbox");
+  assert.equal(afterBuiltinDel.profiles.length, initialCount + 1);
+
+  // Custom deletion works and switches activeProfileId safely
+  const afterCustomDel = deleteCustomProfile(store, customId);
+  assert.equal(afterCustomDel.profiles.length, initialCount);
+  assert.notEqual(afterCustomDel.activeProfileId, customId);
+});
