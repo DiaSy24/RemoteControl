@@ -56,12 +56,46 @@ async function initConfig(): Promise<void> {
 }
 
 async function acquireCaptureStream(config: StreamConfig): Promise<MediaStream> {
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: {
-      frameRate: { ideal: config.fps, max: config.fps },
-    },
-    audio: config.audio ? true : false,
-  });
+  const videoConstraint: MediaTrackConstraints = {
+    frameRate: { ideal: config.fps, max: config.fps },
+  };
+  let stream: MediaStream;
+
+  if (config.audio) {
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraint,
+        audio: true,
+      });
+    } catch (audioErr) {
+      console.warn("[capture] audio loopback failed, falling back to video-only:", audioErr);
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraint,
+          audio: false,
+        });
+      } catch (videoErr) {
+        console.warn("[capture] constrained video failed, retrying basic video-only:", videoErr);
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: false,
+        });
+      }
+    }
+  } else {
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraint,
+        audio: false,
+      });
+    } catch (videoErr) {
+      console.warn("[capture] constrained video failed, retrying basic video-only:", videoErr);
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+    }
+  }
 
   const videoTrack = stream.getVideoTracks()[0];
   if (videoTrack) {
@@ -283,12 +317,22 @@ function attachControlChannel(peer: PeerEntry, channel: RTCDataChannel): void {
           const stream = await ensureStream(currentConfig);
           if (peers.get(peer.peerId) !== peer) return stopSharedStreamIfIdle();
           await Promise.all([
-            peer.videoSender!.replaceTrack(stream.getVideoTracks()[0]),
+            peer.videoSender!.replaceTrack(stream.getVideoTracks()[0] ?? null),
             peer.audioSender!.replaceTrack(stream.getAudioTracks()[0] ?? null),
           ]);
           await applySenderParams(peer, currentConfig);
-        } catch {
-          if (peers.get(peer.peerId) === peer) closePeer(peer.peerId);
+        } catch (err) {
+          console.error("[capture] failed to start display capture after auth:", err);
+          if (peers.get(peer.peerId) === peer) {
+            sendControl(peer, {
+              type: "auth-result",
+              ok: false,
+              error: "Bilgisayarda ekran yakalama başlatılamadı.",
+            });
+            setTimeout(() => {
+              if (peers.get(peer.peerId) === peer) closePeer(peer.peerId);
+            }, 150);
+          }
           return;
         }
       }

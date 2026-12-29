@@ -431,7 +431,7 @@ async function restartNetworking(): Promise<void> {
 }
 
 function setupDisplayMediaHandler(): void {
-  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+  session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
     try {
       const cfg = loadConfig();
       const targetId = effectiveScreenId(cfg.activeScreenId);
@@ -448,7 +448,7 @@ function setupDisplayMediaHandler(): void {
         return;
       }
 
-      if (cfg.stream.audio) {
+      if (request.audioRequested && cfg.stream.audio) {
         callback({
           video: chosen,
           audio: cfg.stream.muteLocalAudio ? "loopbackWithMute" : "loopback",
