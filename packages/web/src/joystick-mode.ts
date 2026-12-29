@@ -12,6 +12,7 @@
 import {
   GamepadButtonMask,
   type GamepadBackend,
+  type GamepadKeyProfile,
   type InputEvent,
 } from "@remotecontrol/shared";
 import { escapeHtml, icon } from "../../shared/src/ui.js";
@@ -41,8 +42,12 @@ export interface JoystickModeCallbacks {
   sendInput: (ev: InputEvent, reliable?: boolean) => void;
   setMediaPaused: (paused: boolean) => void;
   releaseAllInput: () => void;
-  setGamepadMode: (mode: "auto" | "vigem" | "keyboard-mouse") => void;
+  setGamepadMode: (
+    mode: "auto" | "vigem" | "keyboard-mouse",
+    keyProfile?: GamepadKeyProfile,
+  ) => void;
   onActiveChange: (active: boolean) => void;
+  onExitOrientation?: () => void;
 }
 
 interface StickState {
@@ -72,7 +77,10 @@ export class PhoneJoystickMode {
   private selectedControlId: string | null = null;
   private store: JoystickStore = loadJoystickStore();
   private hostBackend: GamepadBackend = "keyboard-mouse";
+  private hostVigemAvailable = false;
   private requestedBackendMode: "auto" | "vigem" | "keyboard-mouse" = "auto";
+  private inputBlocked = false;
+  private inputBlockedReason?: string;
 
   // Live input aggregation
   private heldButtonPointers = new Map<number, { controlId: string; mask: number }>();
@@ -88,6 +96,7 @@ export class PhoneJoystickMode {
   private touchSteeringNorm = 0;
   private touchSteeringActive = false;
   private lastGamepadSig = "";
+  private lastDigitalStateSig = "";
 
   // Hardware & browser lifecycle
   private gyro: SteeringGyroController;
@@ -123,10 +132,51 @@ export class PhoneJoystickMode {
     return this.active;
   }
 
-  setHostBackend(backend: GamepadBackend): void {
+  setHostBackend(backend: GamepadBackend, vigemAvailable?: boolean): void {
     this.hostBackend = backend;
-    if (this.active && this.settingsOpen) {
-      this.render();
+    if (vigemAvailable !== undefined) {
+      this.hostVigemAvailable = vigemAvailable;
+    } else if (backend === "vigem") {
+      this.hostVigemAvailable = true;
+    }
+    if (this.active) {
+      this.updateGyroStatusUi();
+      if (this.settingsOpen) this.render();
+      else this.updateBackendBadge();
+    }
+  }
+
+  setInputBlocked(blocked: boolean, reason?: string): void {
+    this.inputBlocked = blocked;
+    this.inputBlockedReason = reason;
+    if (this.active) {
+      this.updateGyroStatusUi();
+    }
+  }
+
+  private desiredKeyProfile(): GamepadKeyProfile {
+    return this.activeProfile.steeringEnabled
+      ? this.store.settings.racingKeyProfile
+      : this.store.settings.gamepadKeyProfile;
+  }
+
+  private syncHostGamepadConfig(): void {
+    this.callbacks.setGamepadMode(this.requestedBackendMode, this.desiredKeyProfile());
+  }
+
+  private backendBadgeText(): string {
+    if (this.hostBackend === "vigem") return "Xbox";
+    const kp = this.desiredKeyProfile();
+    if (kp === "racing-arrows") return "Oklar";
+    if (kp === "racing-wasd") return "WASD";
+    return "FPS";
+  }
+
+  private updateBackendBadge(): void {
+    const el = this.container.querySelector<HTMLElement>("#joy-backend-pill");
+    if (el) {
+      el.textContent = this.backendBadgeText();
+      el.classList.toggle("vigem", this.hostBackend === "vigem");
     }
   }
 
@@ -175,15 +225,19 @@ export class PhoneJoystickMode {
     this.container.classList.remove("hidden");
     this.applyOledThemeColor(true);
 
-    // Best-effort fullscreen + landscape lock for comfortable two-thumb & steering wheel use
-    if (document.fullscreenEnabled && !document.fullscreenElement) {
-      void document.documentElement.requestFullscreen?.().catch(() => {});
-    }
-    void lockOrientation("landscape");
-    void this.acquireWakeLock();
+    // Tell host the matching keyboard fallback profile (racing arrows/WASD vs FPS) immediately.
+    this.syncHostGamepadConfig();
 
+    // Request gyro permission while still inside the user's click gesture (important for iOS).
     this.syncGyroWithProfile();
+    if (this.activeProfile.steeringEnabled) {
+      void this.gyro.requestPermissionAndStart();
+    }
+
     this.render();
+    void this.acquireWakeLock();
+    // Properly await fullscreen BEFORE locking landscape (Android Chrome requires fullscreen first).
+    await lockOrientation("landscape", { requestFullscreen: true });
   }
 
   exit(): void {
@@ -199,10 +253,6 @@ export class PhoneJoystickMode {
     void this.releaseWakeLock();
     this.applyOledThemeColor(false);
 
-    try {
-      (screen.orientation as unknown as { unlock?: () => void })?.unlock?.();
-    } catch {}
-
     this.stageEl.classList.remove("joystick-mode");
     this.container.classList.add("hidden");
     this.container.innerHTML = "";
@@ -210,6 +260,7 @@ export class PhoneJoystickMode {
     this.callbacks.releaseAllInput();
     this.callbacks.setMediaPaused(false);
     this.callbacks.onActiveChange(false);
+    this.callbacks.onExitOrientation?.();
   }
 
   onVisibilityChange(visible: boolean): void {
@@ -249,6 +300,7 @@ export class PhoneJoystickMode {
     }
     saveJoystickStore(this.store);
     this.releaseAllVirtualInputs();
+    this.syncHostGamepadConfig();
     this.syncGyroWithProfile();
     this.render();
   }
@@ -336,6 +388,7 @@ export class PhoneJoystickMode {
     this.touchSteeringActive = false;
 
     this.lastGamepadSig = "";
+    this.lastDigitalStateSig = "";
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 },
       true,
@@ -368,13 +421,19 @@ export class PhoneJoystickMode {
     const rx = this.rightStick.x;
     const ry = this.rightStick.y;
 
+    // Upgrade to reliable channel whenever steering/pedal crosses active/idle threshold
+    // so unreliable UDP-style drops never miss turning or returning to center.
+    const digitalSig = `${lx < -4500 ? -1 : lx > 4500 ? 1 : 0}:${ly < -4500 ? -1 : ly > 4500 ? 1 : 0}:${lt > 25 ? 1 : 0}:${rt > 25 ? 1 : 0}:${buttons}`;
+    const digitalChanged = digitalSig !== this.lastDigitalStateSig;
+    this.lastDigitalStateSig = digitalSig;
+
     const sig = `${buttons}:${lx}:${ly}:${rx}:${ry}:${lt}:${rt}`;
-    if (!reliable && sig === this.lastGamepadSig) return;
+    if (!reliable && !digitalChanged && sig === this.lastGamepadSig) return;
     this.lastGamepadSig = sig;
 
     this.callbacks.sendInput(
       { type: "gamepad", padIndex: 0, buttons, lx, ly, rx, ry, lt, rt },
-      reliable,
+      reliable || digitalChanged,
     );
   }
 
@@ -408,7 +467,20 @@ export class PhoneJoystickMode {
   private updateGyroStatusUi(): void {
     const banner = this.container.querySelector<HTMLElement>("#joy-gyro-banner");
     if (!banner) return;
-    if (!this.activeProfile.steeringEnabled || this.editMode) {
+    if (this.editMode) {
+      banner.classList.add("hidden");
+      return;
+    }
+    if (this.inputBlocked && this.hostBackend !== "vigem") {
+      banner.classList.remove("hidden");
+      const msg =
+        this.inputBlockedReason === "secure-desktop"
+          ? "Windows güvenli ekranı klavye girişini engelliyor."
+          : "Oyun Yönetici yetkisiyle çalışıyor · PC'de RemoteControl'ü Yönetici başlatın veya Ayarlar'dan ViGEmBus kurun";
+      banner.innerHTML = `<span>${escapeHtml(msg)}</span>`;
+      return;
+    }
+    if (!this.activeProfile.steeringEnabled) {
       banner.classList.add("hidden");
       return;
     }
@@ -448,6 +520,7 @@ export class PhoneJoystickMode {
         <button class="joy-top-btn joy-handle" id="joy-toggle-bar" title="Menüyü aç/gizle">
           ${icon(profile.steeringEnabled ? "wheel" : "pad")}
           <span>${escapeHtml(profile.name)}</span>
+          <em class="joy-backend-pill ${this.hostBackend === "vigem" ? "vigem" : ""}" id="joy-backend-pill">${escapeHtml(this.backendBadgeText())}</em>
         </button>
         <div class="joy-top-actions">
           <button class="joy-top-btn ${!profile.steeringEnabled ? "active" : ""}" id="joy-mode-pad" title="Joystick Modu">
@@ -646,8 +719,11 @@ export class PhoneJoystickMode {
     const profile = this.activeProfile;
     const backendLabel =
       this.hostBackend === "vigem"
-        ? "Xbox 360 Sanal Kol (ViGEm — Tam Analog)"
-        : "Klavye/Fare Öykünmesi (Analog için PC'de ViGEmBus önerilir)";
+        ? "Xbox 360 Sanal Kol (ViGEmBus Aktif — Tam Analog Gaz & Direksiyon)"
+        : this.hostVigemAvailable
+          ? "Klavye/Fare modu seçili (ViGEmBus hazır — Otomatik veya Xbox'a geçebilirsiniz)"
+          : "Klavye Modu (Gerçek analog Xbox kolu için PC'de Ayarlar → ViGEmBus Kur)";
+    const activeKeyProfile = this.desiredKeyProfile();
 
     return `
       <div class="joy-drawer joy-settings-drawer" id="joy-settings-drawer">
@@ -715,6 +791,25 @@ export class PhoneJoystickMode {
               .join("")}
           </div>
           <small class="joy-backend-note">${escapeHtml(backendLabel)}</small>
+        </div>
+
+        <div class="joy-set-group">
+          <label>Klavye Eşlemesi (ViGEmBus yokken)</label>
+          <div class="joy-seg">
+            ${(
+              [
+                ["racing-arrows", "Oklar (NFS)"],
+                ["racing-wasd", "WASD (Yarış)"],
+                ["fps", "FPS / Fare"],
+              ] as const
+            )
+              .map(
+                ([kp, lbl]) =>
+                  `<button data-keyprofile="${kp}" class="${activeKeyProfile === kp ? "active" : ""}">${lbl}</button>`,
+              )
+              .join("")}
+          </div>
+          <small class="joy-backend-note">NFS Most Wanted için "Oklar (NFS)", Forza/GTA/ETS2 için "WASD (Yarış)" seçin.</small>
         </div>
       </div>
     `;
@@ -952,7 +1047,24 @@ export class PhoneJoystickMode {
       btn.onclick = () => {
         const mode = btn.dataset.backend as "auto" | "vigem" | "keyboard-mouse";
         this.requestedBackendMode = mode;
-        this.callbacks.setGamepadMode(mode);
+        this.syncHostGamepadConfig();
+        this.render();
+      };
+    });
+    this.container.querySelectorAll<HTMLButtonElement>("[data-keyprofile]").forEach((btn) => {
+      btn.onclick = () => {
+        const kp = btn.dataset.keyprofile as GamepadKeyProfile;
+        if (this.activeProfile.steeringEnabled) {
+          if (kp === "racing-arrows" || kp === "racing-wasd") {
+            this.store.settings.racingKeyProfile = kp;
+          } else {
+            this.store.settings.gamepadKeyProfile = kp;
+          }
+        } else {
+          this.store.settings.gamepadKeyProfile = kp;
+        }
+        saveJoystickStore(this.store);
+        this.callbacks.setGamepadMode(this.requestedBackendMode, kp);
         this.render();
       };
     });

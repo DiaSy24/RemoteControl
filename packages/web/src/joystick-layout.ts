@@ -3,7 +3,12 @@
  * for OLED Phone Joystick & Steering Wheel Mode.
  */
 
-import { GamepadButtonMask, KEY_CODES, MouseButtonCode } from "@remotecontrol/shared";
+import {
+  GamepadButtonMask,
+  KEY_CODES,
+  MouseButtonCode,
+  type GamepadKeyProfile,
+} from "@remotecontrol/shared";
 
 export type OledDimLevel = "stealth" | "low" | "medium";
 
@@ -55,6 +60,9 @@ export interface JoystickSettings {
   steeringMaxAngle: number;
   steeringDeadzone: number;
   steeringInvert: boolean;
+  /** Keyboard fallback mapping when ViGEmBus is not active on the host PC. */
+  racingKeyProfile: "racing-arrows" | "racing-wasd";
+  gamepadKeyProfile: GamepadKeyProfile;
 }
 
 export interface JoystickStore {
@@ -78,6 +86,8 @@ export const DEFAULT_JOYSTICK_SETTINGS: JoystickSettings = {
   steeringMaxAngle: 55,
   steeringDeadzone: 3,
   steeringInvert: false,
+  racingKeyProfile: "racing-arrows",
+  gamepadKeyProfile: "fps",
 };
 
 /** Full Xbox 360 ergonomic landscape layout containing every standard controller input. */

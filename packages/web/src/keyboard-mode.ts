@@ -5,7 +5,13 @@
 // Reverts to landscape as soon as the keyboard closes (via blur or Android
 // back-button dismissal detected from settled visualViewport resize).
 
-import { currentOrientationType, isOrientationSettling, lockOrientation } from "./orientation.js";
+import {
+  currentOrientationType,
+  isOrientationSettling,
+  lockOrientation,
+  unlockOrientation,
+  type OrientationType,
+} from "./orientation.js";
 
 const STORAGE_KEY = "rc.portraitKeyboard";
 const KEYBOARD_VISIBLE_THRESHOLD_PX = 120;
@@ -41,10 +47,20 @@ export function attachKeyboardMode(
   sessionEl: HTMLElement,
   softKeyboardInput: HTMLTextAreaElement,
   onEnabledChange?: (enabled: boolean) => void,
+  getRestoreOrientation?: () => OrientationType | null,
 ): KeyboardModeHandle {
   let enabled = loadEnabled();
   let keyboardVisible = false;
   let resizeSettleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function restoreOrientation(): void {
+    const target = getRestoreOrientation ? getRestoreOrientation() : "landscape";
+    if (target === "landscape") {
+      void lockOrientation("landscape");
+    } else {
+      void unlockOrientation();
+    }
+  }
 
   function isFocused(): boolean {
     return document.activeElement === softKeyboardInput;
@@ -77,7 +93,7 @@ export function attachKeyboardMode(
     keyboardVisible = false;
     clearTimeout(resizeSettleTimer);
     applyLayout();
-    if (enabled) void lockOrientation("landscape");
+    if (enabled) restoreOrientation();
   }
 
   function onViewportResize(): void {
@@ -107,7 +123,7 @@ export function attachKeyboardMode(
     enabled = next;
     saveEnabled(enabled);
     if (isFocused() && !enabled) {
-      void lockOrientation("landscape");
+      restoreOrientation();
     }
     applyLayout();
     onEnabledChange?.(enabled);

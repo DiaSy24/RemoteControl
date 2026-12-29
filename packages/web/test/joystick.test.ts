@@ -19,6 +19,7 @@ import {
   computeSteeringAngle,
   mapSteeringToAxis,
 } from "../src/steering-gyro.ts";
+import { resolveScreenOrientation } from "../src/orientation.ts";
 
 test("steering gyro computes landscape-primary (90°) and landscape-secondary (270°) signs", () => {
   assert.ok(Math.abs(computeRawSteeringDeg(30, 90) - 30) < 0.01);
@@ -118,4 +119,26 @@ test("joystick layout add/remove/resize/clamp and custom profile management", ()
   const afterCustomDel = deleteCustomProfile(store, customId);
   assert.equal(afterCustomDel.profiles.length, initialCount);
   assert.notEqual(afterCustomDel.activeProfileId, customId);
+});
+
+test("resolveScreenOrientation matches connected remote screen aspect ratio with video fallback", () => {
+  // Landscape remote monitor -> landscape
+  assert.equal(resolveScreenOrientation({ width: 2560, height: 1440 }, null), "landscape");
+  assert.equal(resolveScreenOrientation({ width: 1920, height: 1080 }, { videoWidth: 1080, videoHeight: 1920 }), "landscape");
+
+  // Portrait (vertical) remote monitor -> portrait
+  assert.equal(resolveScreenOrientation({ width: 1080, height: 1920 }, null), "portrait");
+  assert.equal(resolveScreenOrientation({ width: 1080, height: 1080 }, null), "portrait");
+
+  // Fallback to decoded video dimensions when screen metadata is absent
+  assert.equal(resolveScreenOrientation(null, { videoWidth: 1920, videoHeight: 1080 }), "landscape");
+  assert.equal(resolveScreenOrientation(null, { videoWidth: 720, videoHeight: 1280 }), "portrait");
+  assert.equal(resolveScreenOrientation(null, null), null);
+  assert.equal(resolveScreenOrientation({ width: 0, height: 0 }, { videoWidth: 0, videoHeight: 0 }), null);
+});
+
+test("steering gyro portrait fallback uses gamma roll when landscape lock is unavailable", () => {
+  assert.ok(Math.abs(computeRawSteeringDeg(85, 0, 28) - 28) < 0.01);
+  assert.ok(Math.abs(computeRawSteeringDeg(85, 0, -35) - -35) < 0.01);
+  assert.ok(Math.abs(computeRawSteeringDeg(85, 180, 25) - -25) < 0.01);
 });

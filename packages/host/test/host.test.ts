@@ -6,7 +6,16 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
-import { DEFAULT_STUN_SERVERS } from "@remotecontrol/shared";
+import { DEFAULT_STUN_SERVERS, GamepadButtonMask, SCANCODES } from "@remotecontrol/shared";
+import { GamepadInjector } from "../src/main/gamepad.ts";
+import {
+  IOCTL_VIGEM_CHECK_VERSION,
+  IOCTL_VIGEM_PLUGIN_TARGET,
+  IOCTL_VIGEM_UNPLUG_TARGET,
+  IOCTL_VIGEM_WAIT_DEVICE_READY,
+  IOCTL_XUSB_SUBMIT_REPORT,
+  buildXusbSubmitReportBuffer,
+} from "../src/main/vigem.ts";
 import {
   CURRENT_CONFIG_VERSION,
   createDefaultConfig,
@@ -278,4 +287,98 @@ test("generated desktop, tray, and mobile PWA icons exist with valid headers and
   const svg = readFileSync(join(webPublic, "icon.svg"), "utf-8");
   assert.ok(svg.includes("#245fce"), "icon.svg must use brand blue #245fce");
   assert.ok(svg.includes("M10 17H2V5h16v3"), "icon.svg must contain the devices glyph path");
+});
+
+test("ViGEmBus IOCTL codes and XUSB_SUBMIT_REPORT binary layout match BusShared.h", () => {
+  assert.equal(IOCTL_VIGEM_PLUGIN_TARGET, 0x002aa004);
+  assert.equal(IOCTL_VIGEM_UNPLUG_TARGET, 0x002aa008);
+  assert.equal(IOCTL_VIGEM_CHECK_VERSION, 0x002aa00c);
+  assert.equal(IOCTL_VIGEM_WAIT_DEVICE_READY, 0x002aa010);
+  assert.equal(IOCTL_XUSB_SUBMIT_REPORT, 0x002aa804);
+
+  const buf = buildXusbSubmitReportBuffer(1, {
+    wButtons: 0x1000,
+    bLeftTrigger: 40,
+    bRightTrigger: 255,
+    sThumbLX: -16384,
+    sThumbLY: 32767,
+    sThumbRX: 0,
+    sThumbRY: -500,
+  });
+  assert.equal(buf.byteLength, 20);
+  const dv = new DataView(buf.buffer);
+  assert.equal(dv.getUint32(0, true), 20);
+  assert.equal(dv.getUint32(4, true), 1);
+  assert.equal(dv.getUint16(8, true), 0x1000);
+  assert.equal(dv.getUint8(10), 40);
+  assert.equal(dv.getUint8(11), 255);
+  assert.equal(dv.getInt16(12, true), -16384);
+  assert.equal(dv.getInt16(14, true), 32767);
+  assert.equal(dv.getInt16(16, true), 0);
+  assert.equal(dv.getInt16(18, true), -500);
+});
+
+test("GamepadInjector keyboard fallback maps racing-arrows (NFS), racing-wasd, and fps profiles accurately", () => {
+  const keys = new Map<string, boolean>();
+  const mouse = new Map<string, boolean>();
+  const scanToCode = new Map<string, string>(
+    Object.entries(SCANCODES).map(([code, e]) => [`${e.scan}:${e.extended}`, code]),
+  );
+
+  const injector = new GamepadInjector({
+    disableVigem: true,
+    sink: {
+      sendKeyScan(scan, extended, down) {
+        const code = scanToCode.get(`${scan}:${extended}`) ?? `${scan}:${extended}`;
+        keys.set(code, down);
+      },
+      sendMouseButton(btn, down) {
+        mouse.set(btn, down);
+      },
+      sendMouseMoveRelative() {},
+    },
+  });
+
+  const base = { type: "gamepad" as const, padIndex: 0, buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0 };
+
+  // 1. Default racing-arrows (NFS Most Wanted): gentle GAZ (rt=40) -> ArrowUp (NOT LMB), steering -> ArrowLeft/Right
+  injector.setKeyProfile("racing-arrows");
+  injector.inject({ ...base, rt: 40, lx: -12000, buttons: GamepadButtonMask.A | GamepadButtonMask.X });
+  assert.equal(keys.get("ArrowUp"), true);
+  assert.equal(keys.get("ArrowLeft"), true);
+  assert.equal(keys.get("ArrowRight") ?? false, false);
+  assert.equal(keys.get("Space"), true);
+  assert.equal(keys.get("AltLeft"), true);
+  assert.equal(mouse.get("left") ?? false, false);
+
+  // Switch profile -> previously held keys must be cleanly released
+  injector.setKeyProfile("racing-wasd");
+  assert.equal(keys.get("ArrowUp"), false);
+  assert.equal(keys.get("ArrowLeft"), false);
+  assert.equal(keys.get("Space"), false);
+  assert.equal(keys.get("AltLeft"), false);
+
+  // 2. racing-wasd (Forza/GTA/ETS2): GAZ -> KeyW, FREN -> KeyS, right steer -> KeyD
+  injector.inject({ ...base, rt: 200, lx: 18000 });
+  assert.equal(keys.get("KeyW"), true);
+  assert.equal(keys.get("KeyD"), true);
+  assert.equal(mouse.get("left") ?? false, false);
+
+  injector.inject({ ...base, lt: 180, lx: 0 });
+  assert.equal(keys.get("KeyW"), false);
+  assert.equal(keys.get("KeyS"), true);
+  assert.equal(keys.get("KeyD"), false);
+
+  // 3. fps profile: RT -> left mouse, LT -> right mouse, LS -> WASD
+  injector.setKeyProfile("fps");
+  assert.equal(keys.get("KeyS"), false);
+  injector.inject({ ...base, rt: 200, lt: 150, ly: -20000 });
+  assert.equal(mouse.get("left"), true);
+  assert.equal(mouse.get("right"), true);
+  assert.equal(keys.get("KeyW"), true);
+
+  injector.dispose();
+  assert.equal(mouse.get("left"), false);
+  assert.equal(mouse.get("right"), false);
+  assert.equal(keys.get("KeyW"), false);
 });

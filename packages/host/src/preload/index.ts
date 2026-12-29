@@ -93,6 +93,14 @@ const api = {
   setAutostart: (enabled: boolean, startMinimized: boolean): Promise<void> =>
     ipcRenderer.invoke("rc:set-autostart", { enabled, startMinimized }),
   relaunchAsAdmin: (): Promise<boolean> => ipcRenderer.invoke("rc:relaunch-admin"),
+  installVigemBus: (): Promise<{
+    ok: boolean;
+    error?: string;
+    backend?: string;
+    vigemAvailable?: boolean;
+  }> => ipcRenderer.invoke("rc:install-vigem"),
+  reconnectVigemBus: (): Promise<{ backend: string; vigemAvailable: boolean }> =>
+    ipcRenderer.invoke("rc:reconnect-vigem"),
   disconnectClient: (peerId: string): Promise<void> =>
     ipcRenderer.invoke("rc:disconnect-client", peerId),
   disconnectAll: (): Promise<void> => ipcRenderer.invoke("rc:disconnect-all"),

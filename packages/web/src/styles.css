@@ -643,6 +643,28 @@ input, textarea { -webkit-user-select:text; user-select:text }
   border-color: rgba(248, 113, 113, 0.35) !important;
 }
 
+.joy-backend-pill {
+  font-style: normal;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--oled-stroke);
+  color: var(--oled-text);
+  margin-left: 2px;
+}
+
+.joy-topbar.expanded .joy-backend-pill {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.joy-backend-pill.vigem {
+  color: #4ade80 !important;
+  border-color: rgba(74, 222, 128, 0.45) !important;
+}
+
 /* Gyro permission / fallback banner */
 .joy-gyro-banner {
   position: absolute;

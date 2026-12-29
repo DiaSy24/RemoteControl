@@ -61,6 +61,8 @@ function createMockSnapshot(): DashboardSnapshot {
     capabilities: {
       elevated: true,
       gamepadBackend: "vigem",
+      gamepadKeyProfile: "racing-arrows",
+      vigemAvailable: true,
       clipboardSync: true,
       blackoutSupported: true,
       lanDirect: true,
@@ -654,6 +656,24 @@ function renderSystem(s: DashboardSnapshot): string {
         </div>
         <div class="switch-row">
           <div>
+            <div>Sanal Xbox 360 Kolu (ViGEmBus)</div>
+            <div class="muted">${
+              s.capabilities.vigemAvailable
+                ? "ViGEmBus sürücüsü aktif — telefondaki Joystick ve Direksiyon gerçek analog Xbox 360 kolu olarak çalışır."
+                : "Kurulu değil — telefon kolu şu an klavye/fare (Ok Tuşları / WASD) modunda çalışır. Gerçek analog Xbox 360 kolu için tek tıkla kurun."
+            }</div>
+          </div>
+          <div class="row" style="gap:6px">
+            ${
+              s.capabilities.vigemAvailable
+                ? `<span class="badge green">Aktif</span>`
+                : `<button class="btn primary sm" id="btn-install-vigem">ViGEmBus Kur</button>
+                   <button class="btn sm" id="btn-reconnect-vigem">Yenile</button>`
+            }
+          </div>
+        </div>
+        <div class="switch-row">
+          <div>
             <div>Yönetici Yetkisi (UAC / Yönetici Pencereleri)</div>
             <div class="muted">${s.capabilities.elevated ? "Yönetici olarak çalışıyor — tüm pencereler kontrol edilebilir." : "Yönetici pencerelerini kontrol etmek için yükseltin."}</div>
           </div>
@@ -1042,6 +1062,35 @@ function bindEvents(s: DashboardSnapshot): void {
 
   const btnElevate = document.getElementById("btn-elevate");
   if (btnElevate) btnElevate.onclick = () => void api?.relaunchAsAdmin();
+
+  const btnInstallVigem = document.getElementById("btn-install-vigem") as HTMLButtonElement | null;
+  if (btnInstallVigem) {
+    btnInstallVigem.onclick = async () => {
+      btnInstallVigem.disabled = true;
+      showToast("ViGEmBus indiriliyor ve kurulum başlatılıyor…");
+      const res = await api?.installVigemBus();
+      if (res?.vigemAvailable) {
+        showToast("ViGEmBus kuruldu ve Sanal Xbox 360 Kolu aktif edildi!");
+      } else if (res?.ok) {
+        showToast("Kurulum tamamlandı — sürücü algılanmadıysa Yenile'ye basın.");
+      } else {
+        showToast(res?.error ?? "ViGEmBus kurulamadı.");
+      }
+      render();
+    };
+  }
+
+  const btnReconnectVigem = document.getElementById("btn-reconnect-vigem");
+  if (btnReconnectVigem) {
+    btnReconnectVigem.onclick = async () => {
+      const res = await api?.reconnectVigemBus();
+      showToast(
+        res?.vigemAvailable
+          ? "ViGEmBus algılandı — Sanal Xbox 360 Kolu aktif!"
+          : "ViGEmBus henüz algılanmadı.",
+      );
+    };
+  }
 
   const chkAutoUpdate = document.getElementById("chk-auto-update") as HTMLInputElement | null;
   if (chkAutoUpdate) chkAutoUpdate.onchange = () => void api?.setAutoUpdate(chkAutoUpdate.checked);

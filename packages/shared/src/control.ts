@@ -14,10 +14,13 @@ export interface ScreenInfo {
 }
 
 export type GamepadBackend = "vigem" | "keyboard-mouse" | "none";
+export type GamepadKeyProfile = "racing-arrows" | "racing-wasd" | "fps";
 
 export interface HostCapabilities {
   elevated: boolean;
   gamepadBackend: GamepadBackend;
+  gamepadKeyProfile?: GamepadKeyProfile;
+  vigemAvailable?: boolean;
   clipboardSync: boolean;
   blackoutSupported: boolean;
   lanDirect: boolean;
@@ -45,7 +48,11 @@ export type ClientControlMessage =
   | { type: "blackout-set"; active: boolean; lockInput?: boolean }
   | { type: "blackout-pin"; pin: string }
   | { type: "clipboard-sync"; text: string; originId: string }
-  | { type: "gamepad-mode"; mode: "auto" | "vigem" | "keyboard-mouse" }
+  | {
+      type: "gamepad-mode";
+      mode?: "auto" | "vigem" | "keyboard-mouse";
+      keyProfile?: GamepadKeyProfile;
+    }
   | { type: "release-all-input" }
   | { type: "ping"; t: number }
   | { type: "disconnect" };
@@ -74,7 +81,12 @@ export type HostControlMessage =
   | { type: "blackout-state"; state: BlackoutState }
   | { type: "clipboard-sync"; text: string; originId: string }
   | { type: "transport-update"; transport: ConnectionTransport }
-  | { type: "gamepad-backend"; backend: GamepadBackend }
+  | {
+      type: "gamepad-backend";
+      backend: GamepadBackend;
+      vigemAvailable?: boolean;
+      keyProfile?: GamepadKeyProfile;
+    }
   | { type: "capture-status"; state: "ok" | "recovering" | "failed"; detail?: string }
   | { type: "pong"; t: number }
   | { type: "disconnect"; reason?: string };

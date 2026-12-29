@@ -45,13 +45,20 @@ const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 
 /**
- * Computes raw landscape steering tilt angle in degrees from DeviceOrientation `beta`
- * and current `screen.orientation.angle` (0, 90, 270, -90).
+ * Computes raw steering tilt angle in degrees from DeviceOrientation `beta`/`gamma`
+ * and current `screen.orientation.angle` (0, 90, 270, 180).
  */
-export function computeRawSteeringDeg(beta: number, screenAngle: number): number {
+export function computeRawSteeringDeg(beta: number, screenAngle: number, gamma?: number): number {
+  const normalizedScreenAngle = ((screenAngle % 360) + 360) % 360;
+  // If browser couldn't lock landscape (portrait 0° or 180°), fall back to gamma roll
+  // when available so left/right tilt still steers instead of reading pitch.
+  if ((normalizedScreenAngle === 0 || normalizedScreenAngle === 180) && typeof gamma === "number" && !Number.isNaN(gamma)) {
+    const sign = normalizedScreenAngle === 180 ? -1 : 1;
+    return Math.max(-90, Math.min(90, gamma)) * sign;
+  }
+
   const sinVal = Math.max(-1, Math.min(1, Math.sin(beta * DEG2RAD)));
   const elevatedDeg = Math.asin(sinVal) * RAD2DEG;
-  const normalizedScreenAngle = ((screenAngle % 360) + 360) % 360;
   // In landscape-primary (90°), top of phone (+Y) is on the left:
   // turning clockwise (right) raises +Y -> positive beta -> positive steering.
   // In landscape-secondary (270°), top of phone (+Y) is on the right: sign flips.
@@ -64,8 +71,9 @@ export function computeSteeringAngle(
   screenAngle: number,
   zeroOffsetDeg: number,
   invert: boolean,
+  gamma?: number,
 ): number {
-  const raw = computeRawSteeringDeg(beta, screenAngle);
+  const raw = computeRawSteeringDeg(beta, screenAngle, gamma);
   const centered = raw - zeroOffsetDeg;
   return invert ? -centered : centered;
 }
@@ -191,8 +199,9 @@ export class SteeringGyroController {
 
     this.listener = (ev: DeviceOrientationEvent) => {
       if (typeof ev.beta !== "number" || Number.isNaN(ev.beta)) return;
+      const gamma = typeof ev.gamma === "number" && !Number.isNaN(ev.gamma) ? ev.gamma : undefined;
       const angle = currentScreenAngle();
-      const raw = computeRawSteeringDeg(ev.beta, angle);
+      const raw = computeRawSteeringDeg(ev.beta, angle, gamma);
       this.lastRawDeg = raw;
 
       if (!this.hasReading) {
@@ -209,7 +218,7 @@ export class SteeringGyroController {
         this.setStatus("active");
       }
 
-      const targetDeg = computeSteeringAngle(ev.beta, angle, this.zeroOffsetDeg, this.config.invert);
+      const targetDeg = computeSteeringAngle(ev.beta, angle, this.zeroOffsetDeg, this.config.invert, gamma);
       const alpha = Math.max(0.1, Math.min(1, this.config.smoothing));
       this.filteredDeg += alpha * (targetDeg - this.filteredDeg);
 
@@ -218,11 +227,12 @@ export class SteeringGyroController {
     };
 
     window.addEventListener("deviceorientation", this.listener);
+    window.addEventListener("deviceorientationabsolute" as keyof WindowEventMap, this.listener as EventListener);
     this.watchdog = setTimeout(() => {
       if (this.running && !this.hasReading) {
         this.setStatus("unavailable");
       }
-    }, 1400);
+    }, 1800);
   }
 
   stop(): void {
@@ -231,6 +241,7 @@ export class SteeringGyroController {
     this.watchdog = undefined;
     if (this.listener && typeof window !== "undefined") {
       window.removeEventListener("deviceorientation", this.listener);
+      window.removeEventListener("deviceorientationabsolute" as keyof WindowEventMap, this.listener as EventListener);
     }
     this.listener = undefined;
     this.hasReading = false;

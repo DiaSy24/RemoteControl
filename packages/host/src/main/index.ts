@@ -57,6 +57,7 @@ import { WanSignalingClient, type WanStatus } from "./signaling.js";
 import { AppTray } from "./tray.js";
 import { relaunchAsAdmin } from "./uac.js";
 import { Updater } from "./updater.js";
+import { installVigemBusDriver } from "./vigem.js";
 import { closeAllViewers, openViewerWindow } from "./viewer-windows.js";
 import { isProcessElevated } from "./win32.js";
 import { sendLocalWakeOnLan } from "./wol.js";
@@ -133,6 +134,8 @@ function getCapabilities(lanDirect = true): HostCapabilities {
   return {
     elevated: process.platform === "win32" ? isProcessElevated() : false,
     gamepadBackend: gamepadInjector.backend,
+    gamepadKeyProfile: gamepadInjector.currentKeyProfile,
+    vigemAvailable: gamepadInjector.isVigemAvailable,
     clipboardSync: cfg.clipboardSync,
     blackoutSupported: process.platform === "win32",
     lanDirect,
@@ -521,6 +524,33 @@ function registerIpc(): void {
     return ok;
   });
 
+  ipcMain.handle("rc:install-vigem", async () => {
+    const res = await installVigemBusDriver();
+    const backend = gamepadInjector.reconnectVigem();
+    const vigemAvailable = gamepadInjector.isVigemAvailable;
+    sendControlToPeers({
+      type: "gamepad-backend",
+      backend,
+      vigemAvailable,
+      keyProfile: gamepadInjector.currentKeyProfile,
+    });
+    pushSnapshot();
+    return { ...res, backend, vigemAvailable };
+  });
+
+  ipcMain.handle("rc:reconnect-vigem", () => {
+    const backend = gamepadInjector.reconnectVigem();
+    const vigemAvailable = gamepadInjector.isVigemAvailable;
+    sendControlToPeers({
+      type: "gamepad-backend",
+      backend,
+      vigemAvailable,
+      keyProfile: gamepadInjector.currentKeyProfile,
+    });
+    pushSnapshot();
+    return { backend, vigemAvailable };
+  });
+
   ipcMain.handle("rc:check-updates", async () => {
     await updater?.check();
     return updater?.current();
@@ -791,9 +821,15 @@ function registerIpc(): void {
           return null;
         }
         case "gamepad-mode": {
-          const backend = gamepadInjector.setMode(msg.mode);
+          if (msg.keyProfile) gamepadInjector.setKeyProfile(msg.keyProfile);
+          const backend = msg.mode ? gamepadInjector.setMode(msg.mode) : gamepadInjector.backend;
           pushSnapshot();
-          return { type: "gamepad-backend", backend };
+          return {
+            type: "gamepad-backend",
+            backend,
+            vigemAvailable: gamepadInjector.isVigemAvailable,
+            keyProfile: gamepadInjector.currentKeyProfile,
+          };
         }
         case "release-all-input": {
           inputInjector.forceReleaseAll();

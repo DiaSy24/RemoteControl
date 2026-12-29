@@ -1,11 +1,16 @@
 /**
  * Dual-layer Gamepad Injector:
- * 1. If ViGEmBus (`ViGEmClient.dll`) is installed on the Windows host, creates
- *    a real virtual Xbox 360 (XInput) controller and feeds analog axes/triggers.
- * 2. Otherwise (or when user selects "keyboard-mouse"), seamlessly maps
- *    Left Stick -> WASD, Right Stick -> smooth relative mouse look, Triggers ->
- *    LMB/RMB, and face/shoulder buttons -> standard gaming keys so games work
- *    immediately with zero extra drivers.
+ * 1. If ViGEmBus is installed on the Windows host, creates a real virtual
+ *    Xbox 360 (XInput) controller directly via Win32 DeviceIoControl (no external
+ *    ViGEmClient.dll required; also falls back to ViGEmClient.dll if present).
+ * 2. Otherwise (or when user selects "keyboard-mouse"), maps inputs using the
+ *    selected keyboard profile:
+ *    - "racing-arrows": RT/LS↑ -> ArrowUp, LT/LS↓ -> ArrowDown, LX -> ArrowLeft/Right,
+ *      A -> Space (handbrake), X -> AltLeft (nitro), LB/RB -> Ctrl/Shift (shift-/+)
+ *    - "racing-wasd": RT/LS↑ -> KeyW, LT/LS↓ -> KeyS, LX -> KeyA/D, A -> Space,
+ *      X -> ShiftLeft, LB/RB -> KeyQ/KeyE
+ *    - "fps": LS -> WASD, RS -> smooth relative mouse look, RT/LT -> LMB/RMB,
+ *      face/shoulder buttons -> standard PC FPS keys.
  */
 
 import koffi from "koffi";
@@ -13,11 +18,13 @@ import {
   GamepadButtonMask,
   SCANCODES,
   type GamepadBackend,
+  type GamepadKeyProfile,
   type InputEvent,
 } from "@remotecontrol/shared";
-import { sendKeyScan, sendMouseButton, sendMouseMoveRelative } from "./win32.js";
+import { DirectVigemClient, type XusbReportData } from "./vigem.ts";
+import { sendKeyScan, sendMouseButton, sendMouseMoveRelative } from "./win32.ts";
 
-type GamepadEvent = Extract<InputEvent, { type: "gamepad" }>;
+export type GamepadEvent = Extract<InputEvent, { type: "gamepad" }>;
 
 const XUSB_REPORT = koffi.struct("RC_XUSB_REPORT", {
   wButtons: "uint16_t",
@@ -46,7 +53,7 @@ const XUSB_B = 0x2000;
 const XUSB_X = 0x4000;
 const XUSB_Y = 0x8000;
 
-interface VigemApi {
+interface VigemDllApi {
   alloc: () => unknown;
   connect: (client: unknown) => number;
   disconnect: (client: unknown) => void;
@@ -58,7 +65,7 @@ interface VigemApi {
   targetX360Update: (client: unknown, target: unknown, report: object) => number;
 }
 
-function tryLoadVigem(): VigemApi | null {
+function tryLoadVigemDll(): VigemDllApi | null {
   if (process.platform !== "win32") return null;
   const candidates = [
     "ViGEmClient.dll",
@@ -87,7 +94,7 @@ function tryLoadVigem(): VigemApi | null {
   return null;
 }
 
-function toXusbButtons(mask: number): number {
+export function toXusbButtons(mask: number): number {
   let out = 0;
   if (mask & GamepadButtonMask.DpadUp) out |= XUSB_DPAD_UP;
   if (mask & GamepadButtonMask.DpadDown) out |= XUSB_DPAD_DOWN;
@@ -107,14 +114,32 @@ function toXusbButtons(mask: number): number {
   return out;
 }
 
-const STICK_DEADZONE = 6500;
+export interface GamepadInputSink {
+  sendKeyScan: (scan: number, extended: boolean, down: boolean) => void;
+  sendMouseButton: (button: "left" | "right", down: boolean) => void;
+  sendMouseMoveRelative: (dx: number, dy: number) => void;
+}
+
+export interface GamepadInjectorOptions {
+  sink?: GamepadInputSink;
+  disableVigem?: boolean;
+}
+
+const STICK_DEADZONE = 4500;
+const TRIGGER_THRESHOLD = 25;
 const LOOK_SPEED_PX_PER_TICK = 18;
 
 export class GamepadInjector {
-  private vigem: VigemApi | null = null;
-  private vigemClient: unknown = null;
-  private vigemTarget: unknown = null;
+  private readonly sink: GamepadInputSink;
+  private readonly disableVigem: boolean;
+
+  private directVigem: DirectVigemClient | null = null;
+  private vigemDll: VigemDllApi | null = null;
+  private vigemDllClient: unknown = null;
+  private vigemDllTarget: unknown = null;
+
   private mode: "auto" | "vigem" | "keyboard-mouse" = "auto";
+  private keyProfile: GamepadKeyProfile = "racing-arrows";
 
   // Keyboard/mouse emulation state
   private heldKeys = new Set<string>();
@@ -124,12 +149,24 @@ export class GamepadInjector {
   private ryNorm = 0;
   private lookTimer?: ReturnType<typeof setInterval>;
 
-  constructor() {
-    this.initVigem();
+  constructor(opts: GamepadInjectorOptions = {}) {
+    this.sink = opts.sink ?? { sendKeyScan, sendMouseButton, sendMouseMoveRelative };
+    this.disableVigem = Boolean(opts.disableVigem);
+    if (!this.disableVigem) {
+      this.initVigem();
+    }
   }
 
   private initVigem(): void {
-    const api = tryLoadVigem();
+    // 1. Prefer direct Win32 DeviceIoControl client (zero external DLL needed)
+    const direct = DirectVigemClient.connect();
+    if (direct) {
+      this.directVigem = direct;
+      return;
+    }
+
+    // 2. Fallback to ViGEmClient.dll if present on PATH
+    const api = tryLoadVigemDll();
     if (!api) return;
     const client = api.alloc();
     if (!client) return;
@@ -139,39 +176,103 @@ export class GamepadInjector {
       api.free(client);
       return;
     }
-    this.vigem = api;
-    this.vigemClient = client;
+    this.vigemDll = api;
+    this.vigemDllClient = client;
+  }
+
+  private disposeVigemHandles(): void {
+    if (this.directVigem) {
+      this.directVigem.dispose();
+      this.directVigem = null;
+    }
+    if (this.vigemDll && this.vigemDllClient) {
+      if (this.vigemDllTarget) {
+        try {
+          this.vigemDll.targetRemove(this.vigemDllClient, this.vigemDllTarget);
+          this.vigemDll.targetFree(this.vigemDllTarget);
+        } catch {}
+        this.vigemDllTarget = null;
+      }
+      try {
+        this.vigemDll.disconnect(this.vigemDllClient);
+        this.vigemDll.free(this.vigemDllClient);
+      } catch {}
+      this.vigemDllClient = null;
+      this.vigemDll = null;
+    }
+  }
+
+  get isVigemAvailable(): boolean {
+    return Boolean(this.directVigem || (this.vigemDll && this.vigemDllClient));
   }
 
   get backend(): GamepadBackend {
     if (this.mode === "keyboard-mouse") return "keyboard-mouse";
-    if (this.vigem && this.vigemClient) return "vigem";
+    if (this.isVigemAvailable) return "vigem";
     return "keyboard-mouse";
+  }
+
+  get currentKeyProfile(): GamepadKeyProfile {
+    return this.keyProfile;
+  }
+
+  /** Re-probes ViGEmBus driver (e.g. immediately after user installs ViGEmBus). */
+  reconnectVigem(): GamepadBackend {
+    this.releaseAll();
+    this.disposeVigemHandles();
+    if (!this.disableVigem) {
+      this.initVigem();
+    }
+    return this.backend;
   }
 
   setMode(mode: "auto" | "vigem" | "keyboard-mouse"): GamepadBackend {
     this.releaseAll();
     this.mode = mode;
+    if (mode !== "keyboard-mouse" && !this.isVigemAvailable && !this.disableVigem) {
+      this.initVigem();
+    }
     return this.backend;
   }
 
+  setKeyProfile(profile: GamepadKeyProfile): GamepadKeyProfile {
+    if (this.keyProfile !== profile) {
+      this.releaseAll();
+      this.keyProfile = profile;
+    }
+    return this.keyProfile;
+  }
+
   private ensureVigemTarget(): boolean {
-    if (!this.vigem || !this.vigemClient) return false;
-    if (this.vigemTarget) return true;
-    const target = this.vigem.targetX360Alloc();
+    if (this.directVigem) {
+      return this.directVigem.ensureXbox360Target();
+    }
+    if (!this.vigemDll || !this.vigemDllClient) return false;
+    if (this.vigemDllTarget) return true;
+    const target = this.vigemDll.targetX360Alloc();
     if (!target) return false;
-    const res = this.vigem.targetAdd(this.vigemClient, target);
+    const res = this.vigemDll.targetAdd(this.vigemDllClient, target);
     if (res !== 0x20000000) {
-      this.vigem.targetFree(target);
+      this.vigemDll.targetFree(target);
       return false;
     }
-    this.vigemTarget = target;
+    this.vigemDllTarget = target;
     return true;
+  }
+
+  private submitVigemReport(report: XusbReportData): boolean {
+    if (this.directVigem) {
+      return this.directVigem.updateXbox360(report);
+    }
+    if (this.vigemDll && this.vigemDllClient && this.vigemDllTarget) {
+      return this.vigemDll.targetX360Update(this.vigemDllClient, this.vigemDllTarget, report) === 0x20000000;
+    }
+    return false;
   }
 
   inject(event: GamepadEvent): void {
     if (this.backend === "vigem" && this.ensureVigemTarget()) {
-      this.vigem!.targetX360Update(this.vigemClient, this.vigemTarget, {
+      this.submitVigemReport({
         wButtons: toXusbButtons(event.buttons),
         bLeftTrigger: event.lt,
         bRightTrigger: event.rt,
@@ -194,17 +295,75 @@ export class GamepadInjector {
     if (!entry) return;
     if (down) this.heldKeys.add(code);
     else this.heldKeys.delete(code);
-    sendKeyScan(entry.scan, entry.extended, down);
+    this.sink.sendKeyScan(entry.scan, entry.extended, down);
+  }
+
+  private stopLookTimer(): void {
+    if (this.lookTimer) {
+      clearInterval(this.lookTimer);
+      this.lookTimer = undefined;
+    }
+    this.rxNorm = 0;
+    this.ryNorm = 0;
   }
 
   private injectKeyboardMouse(e: GamepadEvent): void {
-    // Left stick -> WASD
+    if (this.keyProfile === "racing-arrows") {
+      this.stopLookTimer();
+      const gas = e.rt > TRIGGER_THRESHOLD || e.ly < -STICK_DEADZONE || Boolean(e.buttons & GamepadButtonMask.DpadUp);
+      const brake = e.lt > TRIGGER_THRESHOLD || e.ly > STICK_DEADZONE || Boolean(e.buttons & GamepadButtonMask.DpadDown);
+      const left = e.lx < -STICK_DEADZONE || Boolean(e.buttons & GamepadButtonMask.DpadLeft);
+      const right = e.lx > STICK_DEADZONE || Boolean(e.buttons & GamepadButtonMask.DpadRight);
+
+      this.setKey("ArrowUp", gas);
+      this.setKey("ArrowDown", brake);
+      this.setKey("ArrowLeft", left);
+      this.setKey("ArrowRight", right);
+
+      this.setKey("Space", Boolean(e.buttons & GamepadButtonMask.A));        // Handbrake
+      this.setKey("KeyB", Boolean(e.buttons & GamepadButtonMask.B));         // Look back
+      this.setKey("AltLeft", Boolean(e.buttons & GamepadButtonMask.X));      // Nitro (NFS default)
+      this.setKey("KeyC", Boolean(e.buttons & GamepadButtonMask.Y));         // Camera
+      this.setKey("ControlLeft", Boolean(e.buttons & GamepadButtonMask.LB)); // Shift -
+      this.setKey("ShiftLeft", Boolean(e.buttons & GamepadButtonMask.RB));   // Shift +
+      this.setKey("Escape", Boolean(e.buttons & GamepadButtonMask.Start));
+      this.setKey("Tab", Boolean(e.buttons & GamepadButtonMask.Back));
+      return;
+    }
+
+    if (this.keyProfile === "racing-wasd") {
+      this.stopLookTimer();
+      const gas = e.rt > TRIGGER_THRESHOLD || e.ly < -STICK_DEADZONE;
+      const brake = e.lt > TRIGGER_THRESHOLD || e.ly > STICK_DEADZONE;
+      const left = e.lx < -STICK_DEADZONE;
+      const right = e.lx > STICK_DEADZONE;
+
+      this.setKey("KeyW", gas);
+      this.setKey("KeyS", brake);
+      this.setKey("KeyA", left);
+      this.setKey("KeyD", right);
+
+      this.setKey("Space", Boolean(e.buttons & GamepadButtonMask.A));        // Handbrake
+      this.setKey("KeyC", Boolean(e.buttons & GamepadButtonMask.B));
+      this.setKey("ShiftLeft", Boolean(e.buttons & GamepadButtonMask.X));    // Nitro / Boost
+      this.setKey("KeyV", Boolean(e.buttons & GamepadButtonMask.Y));         // Camera
+      this.setKey("KeyQ", Boolean(e.buttons & GamepadButtonMask.LB));        // Shift -
+      this.setKey("KeyE", Boolean(e.buttons & GamepadButtonMask.RB));        // Shift +
+      this.setKey("Escape", Boolean(e.buttons & GamepadButtonMask.Start));
+      this.setKey("Tab", Boolean(e.buttons & GamepadButtonMask.Back));
+      this.setKey("ArrowUp", Boolean(e.buttons & GamepadButtonMask.DpadUp));
+      this.setKey("ArrowDown", Boolean(e.buttons & GamepadButtonMask.DpadDown));
+      this.setKey("ArrowLeft", Boolean(e.buttons & GamepadButtonMask.DpadLeft));
+      this.setKey("ArrowRight", Boolean(e.buttons & GamepadButtonMask.DpadRight));
+      return;
+    }
+
+    // Default "fps" profile: Left stick -> WASD, Right stick -> Mouse look, Triggers -> LMB/RMB
     this.setKey("KeyW", e.ly < -STICK_DEADZONE);
     this.setKey("KeyS", e.ly > STICK_DEADZONE);
     this.setKey("KeyA", e.lx < -STICK_DEADZONE);
     this.setKey("KeyD", e.lx > STICK_DEADZONE);
 
-    // Face & shoulder buttons -> common PC game controls
     this.setKey("Space", Boolean(e.buttons & GamepadButtonMask.A));
     this.setKey("ControlLeft", Boolean(e.buttons & GamepadButtonMask.B));
     this.setKey("KeyR", Boolean(e.buttons & GamepadButtonMask.X));
@@ -219,16 +378,15 @@ export class GamepadInjector {
     this.setKey("ArrowLeft", Boolean(e.buttons & GamepadButtonMask.DpadLeft));
     this.setKey("ArrowRight", Boolean(e.buttons & GamepadButtonMask.DpadRight));
 
-    // Triggers -> Left/Right mouse buttons
-    const rmb = e.lt > 80;
-    const lmb = e.rt > 80;
+    const rmb = e.lt > TRIGGER_THRESHOLD;
+    const lmb = e.rt > TRIGGER_THRESHOLD;
     if (lmb !== this.heldLmb) {
       this.heldLmb = lmb;
-      sendMouseButton("left", lmb);
+      this.sink.sendMouseButton("left", lmb);
     }
     if (rmb !== this.heldRmb) {
       this.heldRmb = rmb;
-      sendMouseButton("right", rmb);
+      this.sink.sendMouseButton("right", rmb);
     }
 
     // Right stick -> smooth 60 Hz relative mouse look
@@ -239,46 +397,38 @@ export class GamepadInjector {
       if (!this.lookTimer) {
         this.lookTimer = setInterval(() => {
           if (this.rxNorm === 0 && this.ryNorm === 0) {
-            clearInterval(this.lookTimer);
-            this.lookTimer = undefined;
+            this.stopLookTimer();
             return;
           }
-          // Non-linear response curve for precision aiming + fast turns
           const dx = Math.sign(this.rxNorm) * Math.pow(Math.abs(this.rxNorm), 1.6) * LOOK_SPEED_PX_PER_TICK;
           const dy = Math.sign(this.ryNorm) * Math.pow(Math.abs(this.ryNorm), 1.6) * LOOK_SPEED_PX_PER_TICK;
-          sendMouseMoveRelative(dx, dy);
+          this.sink.sendMouseMoveRelative(dx, dy);
         }, 16);
       }
     } else if (this.lookTimer) {
-      clearInterval(this.lookTimer);
-      this.lookTimer = undefined;
+      this.stopLookTimer();
     }
   }
 
   releaseAll(): void {
-    if (this.lookTimer) {
-      clearInterval(this.lookTimer);
-      this.lookTimer = undefined;
-    }
-    this.rxNorm = 0;
-    this.ryNorm = 0;
+    this.stopLookTimer();
 
     for (const code of this.heldKeys) {
       const entry = SCANCODES[code];
-      if (entry) sendKeyScan(entry.scan, entry.extended, false);
+      if (entry) this.sink.sendKeyScan(entry.scan, entry.extended, false);
     }
     this.heldKeys.clear();
     if (this.heldLmb) {
       this.heldLmb = false;
-      sendMouseButton("left", false);
+      this.sink.sendMouseButton("left", false);
     }
     if (this.heldRmb) {
       this.heldRmb = false;
-      sendMouseButton("right", false);
+      this.sink.sendMouseButton("right", false);
     }
 
-    if (this.vigem && this.vigemClient && this.vigemTarget) {
-      this.vigem.targetX360Update(this.vigemClient, this.vigemTarget, {
+    if (this.isVigemAvailable) {
+      this.submitVigemReport({
         wButtons: 0,
         bLeftTrigger: 0,
         bRightTrigger: 0,
@@ -292,19 +442,6 @@ export class GamepadInjector {
 
   dispose(): void {
     this.releaseAll();
-    if (this.vigem && this.vigemClient) {
-      if (this.vigemTarget) {
-        try {
-          this.vigem.targetRemove(this.vigemClient, this.vigemTarget);
-          this.vigem.targetFree(this.vigemTarget);
-        } catch {}
-        this.vigemTarget = null;
-      }
-      try {
-        this.vigem.disconnect(this.vigemClient);
-        this.vigem.free(this.vigemClient);
-      } catch {}
-      this.vigemClient = null;
-    }
+    this.disposeVigemHandles();
   }
 }

@@ -24,6 +24,14 @@ import { WebGamepadPoller } from "./gamepad.js";
 import { PhoneJoystickMode } from "./joystick-mode.js";
 import { attachKeyboardInput, type KeyboardInputController } from "./keyboard.js";
 import { attachKeyboardMode, type KeyboardModeHandle } from "./keyboard-mode.js";
+import {
+  currentOrientationType,
+  isMobileTouchDevice,
+  lockOrientation,
+  resolveScreenOrientation,
+  unlockOrientation,
+  type OrientationType,
+} from "./orientation.js";
 import { RemotePeerClient } from "./peer.js";
 import { attachPointerInput, normalizedToClient, type PointerInputHandle } from "./pointer.js";
 import { StreamStatsTracker, type TelemetrySnapshot } from "./stats.js";
@@ -130,8 +138,52 @@ let stageEvents: AbortController | null = null;
 let gameOverlay: MobileGameOverlay | null = null;
 let joystickMode: PhoneJoystickMode | null = null;
 let hostGamepadBackend: GamepadBackend = "keyboard-mouse";
+let hostVigemAvailable = false;
 let gamepadPoller: WebGamepadPoller | null = null;
 let statsTracker: StreamStatsTracker | null = null;
+let orientationTapFallbackCleanup: (() => void) | null = null;
+
+function clearOrientationTapFallback(): void {
+  orientationTapFallbackCleanup?.();
+  orientationTapFallbackCleanup = null;
+}
+
+function getDesiredSessionOrientation(video?: HTMLVideoElement | null): OrientationType | null {
+  const activeScreen = screens.find((s) => s.id === activeScreenId) ?? screens[0] ?? null;
+  const v = video ?? (document.getElementById("stage-video") as HTMLVideoElement | null);
+  return resolveScreenOrientation(activeScreen, v);
+}
+
+function syncSessionOrientation(stageEl?: HTMLElement | null, video?: HTMLVideoElement | null): void {
+  clearOrientationTapFallback();
+  if (!connected || !authenticated || joystickMode?.isActive) return;
+  if (!isMobileTouchDevice()) return;
+
+  const target = getDesiredSessionOrientation(video);
+  if (!target) return;
+
+  if (target === "landscape") {
+    void lockOrientation("landscape", { requestFullscreen: true }).then((locked) => {
+      if (locked || !connected || !authenticated || joystickMode?.isActive) return;
+      if (currentOrientationType() === "landscape") return;
+      const stage = stageEl ?? document.getElementById("session-stage");
+      if (!stage) return;
+      // Non-PWA mobile browser tab where transient user activation expired before auth completed:
+      // lock landscape on the first user tap inside the session stage.
+      const onFirstTap = () => {
+        orientationTapFallbackCleanup = null;
+        if (!connected || !authenticated || joystickMode?.isActive) return;
+        if (getDesiredSessionOrientation() !== "landscape") return;
+        void lockOrientation("landscape", { requestFullscreen: true });
+      };
+      stage.addEventListener("pointerdown", onFirstTap, { once: true, capture: true });
+      orientationTapFallbackCleanup = () =>
+        stage.removeEventListener("pointerdown", onFirstTap, { capture: true });
+    });
+  } else {
+    void unlockOrientation({ exitAutoFullscreen: true });
+  }
+}
 
 async function detectLanOrigin(): Promise<void> {
   try {
@@ -419,6 +471,7 @@ function renderSheetContent(sheetEl: HTMLElement): void {
       activeScreenId = shScreen.value;
       viewTransform?.reset();
       peer?.sendControl({ type: "select-screen", screenId: shScreen.value });
+      syncSessionOrientation();
     };
   }
   sheetEl.querySelector<HTMLInputElement>("#sh-audio")!.onchange = (e) =>
@@ -532,7 +585,12 @@ function mountSessionStage(): HTMLVideoElement {
   };
 
   viewTransform = attachViewTransform(videoWrap, video);
-  keyboardMode = attachKeyboardMode(stageEl, softKeyboardInput);
+  keyboardMode = attachKeyboardMode(
+    stageEl,
+    softKeyboardInput,
+    undefined,
+    () => getDesiredSessionOrientation(video),
+  );
 
   renderHudContent(hudEl);
   renderSheetContent(sheetEl);
@@ -577,7 +635,7 @@ function mountSessionStage(): HTMLVideoElement {
     sendInput: (ev, rel) => peer?.sendInput(ev, rel),
     setMediaPaused: (paused) => peer?.sendControl({ type: "media-pause", paused }),
     releaseAllInput: () => peer?.sendControl({ type: "release-all-input" }),
-    setGamepadMode: (mode) => peer?.sendControl({ type: "gamepad-mode", mode }),
+    setGamepadMode: (mode, keyProfile) => peer?.sendControl({ type: "gamepad-mode", mode, keyProfile }),
     onActiveChange: (active) => {
       if (active) {
         if (sheetVisible) {
@@ -598,8 +656,11 @@ function mountSessionStage(): HTMLVideoElement {
         gamepadPoller?.start();
       }
     },
+    onExitOrientation: () => {
+      syncSessionOrientation(stageEl, video);
+    },
   });
-  joystickMode.setHostBackend(hostGamepadBackend);
+  joystickMode.setHostBackend(hostGamepadBackend, hostVigemAvailable);
 
   gamepadPoller = new WebGamepadPoller(
     (ev, rel) => peer?.sendInput(ev, rel),
@@ -633,6 +694,16 @@ function mountSessionStage(): HTMLVideoElement {
     () => {
       btnPlock.classList.toggle("active", document.pointerLockElement === video);
     },
+    { signal: stageEvents.signal },
+  );
+  video.addEventListener(
+    "loadedmetadata",
+    () => syncSessionOrientation(stageEl, video),
+    { signal: stageEvents.signal },
+  );
+  video.addEventListener(
+    "resize",
+    () => syncSessionOrientation(stageEl, video),
     { signal: stageEvents.signal },
   );
 
@@ -698,6 +769,8 @@ function mountSessionStage(): HTMLVideoElement {
   }
   if (isDemo && urlParams.get("joystick") === "1") {
     void joystickMode.enter({ steering: urlParams.get("wheel") === "1" });
+  } else {
+    syncSessionOrientation(stageEl, video);
   }
 
   return video;
@@ -706,6 +779,7 @@ function mountSessionStage(): HTMLVideoElement {
 let timeout: ReturnType<typeof setTimeout>;
 function stopSession(): void {
   clearTimeout(timeout);
+  clearOrientationTapFallback();
   authenticated = connected = sheetVisible = hudVisible = false;
   const previous = peer;
   peer = null;
@@ -721,11 +795,13 @@ function stopSession(): void {
   joystickMode?.dispose();
   pointer = keyboard = keyboardMode = viewTransform = gameOverlay = joystickMode = statsTracker = gamepadPoller = null;
   hostGamepadBackend = "keyboard-mouse";
+  hostVigemAvailable = false;
   drafts.delete("in-password");
   screens = [];
   blackoutState = null;
   activeScreenId = "";
   streamConfig = { ...DEFAULT_STREAM_CONFIG };
+  void unlockOrientation({ exitAutoFullscreen: true });
 }
 
 function fail(reason: string): void {
@@ -817,6 +893,7 @@ function startSession(opts: {
           if (msg.capabilities?.gamepadBackend) {
             hostGamepadBackend = msg.capabilities.gamepadBackend;
           }
+          hostVigemAvailable = Boolean(msg.capabilities?.vigemAvailable ?? hostGamepadBackend === "vigem");
           peer?.applyPlayoutDelay(streamConfig.lowLatencyPlayout);
           if (!connected) {
             connected = true;
@@ -826,7 +903,8 @@ function startSession(opts: {
               void videoEl.play().catch(() => {});
             }
           } else {
-            joystickMode?.setHostBackend(hostGamepadBackend);
+            joystickMode?.setHostBackend(hostGamepadBackend, hostVigemAvailable);
+            syncSessionOrientation(undefined, videoEl);
           }
         } else {
           localStorage.removeItem(resumeKey);
@@ -842,13 +920,17 @@ function startSession(opts: {
         activeScreenId = msg.activeScreenId;
         const sheet = document.getElementById("web-sheet");
         if (sheet && sheetVisible) renderSheetContent(sheet);
+        syncSessionOrientation(undefined, videoEl);
       } else if (msg.type === "blackout-state") {
         blackoutState = msg.state;
         const checkbox = document.querySelector<HTMLInputElement>("#sh-blackout");
         if (checkbox) checkbox.checked = msg.state.active;
       } else if (msg.type === "gamepad-backend") {
         hostGamepadBackend = msg.backend;
-        joystickMode?.setHostBackend(msg.backend);
+        if (msg.vigemAvailable !== undefined) hostVigemAvailable = msg.vigemAvailable;
+        joystickMode?.setHostBackend(msg.backend, hostVigemAvailable);
+      } else if (msg.type === "input-blocked") {
+        joystickMode?.setInputBlocked(msg.blocked, msg.reason);
       }
     },
     onDisconnect: (reason) => {
