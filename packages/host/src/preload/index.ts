@@ -24,9 +24,8 @@ export interface DashboardSnapshot {
   lanAddresses: string[];
   lanUrl: string;
   wanEnabled: boolean;
+  wanConfigured: boolean;
   wanStatus: string;
-  wanSignalUrl: string;
-  wanAccessToken: string;
   wanUrl: string;
   screens: ScreenInfo[];
   activeScreenId: string;
@@ -72,11 +71,8 @@ const api = {
     port: number;
     discoveryEnabled: boolean;
   }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke("rc:set-lan", opts),
-  setWanSettings: (opts: {
-    enabled: boolean;
-    signalUrl: string;
-    accessToken: string;
-  }): Promise<{ ok: boolean }> => ipcRenderer.invoke("rc:set-wan", opts),
+  setWanSettings: (opts: { enabled: boolean }): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke("rc:set-wan", opts),
   addFirewallRules: (): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke("rc:firewall-rules"),
   setClipboardSync: (enabled: boolean): Promise<void> =>
@@ -99,7 +95,7 @@ const api = {
     signalUrl?: string;
     accessToken?: string;
     password?: string;
-  }): Promise<void> => ipcRenderer.invoke("rc:open-viewer", target),
+  }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke("rc:open-viewer", target),
   saveDevice: (device: {
     id?: string;
     name: string;

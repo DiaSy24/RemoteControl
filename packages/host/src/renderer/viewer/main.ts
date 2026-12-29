@@ -10,6 +10,7 @@ import {
   STREAM_FPS_OPTIONS,
   STREAM_SCALE_OPTIONS,
   encodeInput,
+  normalizeDeviceId,
   type BlackoutState,
   type ClientControlMessage,
   type HostControlMessage,
@@ -27,7 +28,8 @@ const params = new URLSearchParams(location.search);
 const targetName = params.get("name") || "Uzak Bilgisayar";
 const lanAddress = params.get("lanAddress") || "";
 const lanPort = Number(params.get("lanPort") || 48210);
-const deviceId = params.get("deviceId") || "";
+const rawDeviceId = params.get("deviceId") || "";
+const deviceId = normalizeDeviceId(rawDeviceId) || rawDeviceId.trim();
 const signalUrl = params.get("signalUrl") || "";
 const accessToken = params.get("accessToken") || "";
 const presetPassword = params.get("password") || "";
@@ -329,23 +331,38 @@ function disconnected(message = "Bağlantı kesildi."): void {
 }
 
 async function connect(): Promise<void> {
+  const cleanSignalBase = signalUrl.trim().replace(/\/+$/, "");
   const wsUrl = lanAddress
     ? `ws://${lanAddress}:${lanPort}/ws?role=client`
-    : `${signalUrl.replace(/^http/i, "ws").replace(/\/+$/, "")}/ws?deviceId=${encodeURIComponent(deviceId)}&role=client${accessToken ? `&token=${encodeURIComponent(accessToken)}` : ""}`;
+    : `${cleanSignalBase.replace(/^http/i, "ws")}/ws?deviceId=${encodeURIComponent(deviceId)}&role=client${accessToken ? `&token=${encodeURIComponent(accessToken)}` : ""}`;
 
-  if (!lanAddress && !signalUrl) {
+  if (!lanAddress && (!cleanSignalBase || !deviceId)) {
     clearTimeout(connectTimer);
-    authStatus.textContent = "Bilgisayar veya sunucu adresi eksik.";
+    authStatus.textContent = "Bilgisayar kodu veya bağlantı adresi eksik.";
     return;
   }
 
   authStatus.textContent = lanAddress
-    ? `LAN doğrudan bağlanılıyor (${lanAddress}:${lanPort})...`
-    : "Sinyal sunucusuna bağlanılıyor...";
+    ? `Yerel ağdan doğrudan bağlanılıyor (${lanAddress}:${lanPort})...`
+    : "Uzak bilgisayara bağlanılıyor...";
 
-  const iceServers: RTCIceServer[] = lanAddress
-    ? []
-    : [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+  let iceServers: RTCIceServer[] = [];
+  if (!lanAddress) {
+    iceServers = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+    try {
+      const httpBase = cleanSignalBase.replace(/^ws/i, "http");
+      const iceUrl = new URL(`${httpBase}/api/ice`);
+      if (deviceId) iceUrl.searchParams.set("deviceId", deviceId);
+      if (accessToken) iceUrl.searchParams.set("token", accessToken);
+      const res = await fetch(iceUrl);
+      if (res.ok) {
+        const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+        if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+          iceServers = data.iceServers;
+        }
+      }
+    } catch {}
+  }
 
   const socket = new WebSocket(wsUrl);
   ws = socket;

@@ -5,6 +5,7 @@ import {
   STREAM_CODEC_OPTIONS,
   STREAM_FPS_OPTIONS,
   STREAM_SCALE_OPTIONS,
+  normalizeDeviceId,
   type BlackoutState,
   type HostControlMessage,
   type ScreenInfo,
@@ -32,8 +33,54 @@ interface LanHostInfo {
   lanDirect: boolean;
 }
 
+interface RecentRemoteDevice {
+  deviceId: string;
+  hostName: string;
+  lastConnectedAt: number;
+}
+
+const RECENT_DEVICES_KEY = "rc:web-recent-devices";
+
+function loadRecentDevices(): RecentRemoteDevice[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_DEVICES_KEY) || "[]");
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(
+      (d): d is RecentRemoteDevice =>
+        Boolean(d && typeof d.deviceId === "string" && typeof d.hostName === "string"),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentDevice(deviceId: string, hostName: string): void {
+  const norm = normalizeDeviceId(deviceId);
+  if (!norm) return;
+  const list = loadRecentDevices().filter((d) => d.deviceId !== norm);
+  list.unshift({ deviceId: norm, hostName: hostName || norm, lastConnectedAt: Date.now() });
+  try {
+    localStorage.setItem(RECENT_DEVICES_KEY, JSON.stringify(list.slice(0, 6)));
+  } catch {}
+}
+
+function removeRecentDevice(deviceId: string): void {
+  const norm = normalizeDeviceId(deviceId);
+  const list = loadRecentDevices().filter((d) => d.deviceId !== norm);
+  try {
+    localStorage.setItem(RECENT_DEVICES_KEY, JSON.stringify(list));
+    localStorage.removeItem(`rc:web-resume:${location.origin}:${norm}`);
+  } catch {}
+}
+
+function formatDeviceCodeDraft(raw: string): string {
+  const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8);
+  return clean.length > 4 ? `${clean.slice(0, 4)}-${clean.slice(4)}` : clean;
+}
+
 let lanInfo: LanHostInfo | null = null;
-let connectMode: "lan" | "wan" = urlParams.get("deviceId") ? "wan" : "lan";
+let connectMode: "lan" | "wan" = "wan";
+let showPassword = false;
 const drafts = new Map<string, string>();
 let connected = isDemo;
 let authenticated = isDemo;
@@ -79,16 +126,22 @@ async function detectLanOrigin(): Promise<void> {
       const data = (await res.json()) as LanHostInfo;
       if (data.lanDirect && data.deviceId) {
         lanInfo = data;
-        if (!urlParams.get("deviceId")) connectMode = "lan";
+        connectMode = urlParams.get("deviceId") ? "wan" : "lan";
+        return;
       }
     }
   } catch {}
+  connectMode = "wan";
 }
 
 function renderConnectScreen(): void {
-  const defaultSignalUrl = urlParams.get("signalUrl") || location.origin;
-  const defaultDeviceId = urlParams.get("deviceId") || lanInfo?.deviceId || "";
-  const defaultLanUrl = lanInfo ? location.origin : localStorage.getItem("rc:last-lan-url") || "";
+  const isLanHosted = Boolean(lanInfo);
+  const isWanMode = !isLanHosted || connectMode === "wan";
+  const queryDeviceId = normalizeDeviceId(urlParams.get("deviceId") || "");
+  const defaultDeviceId = queryDeviceId || (isLanHosted ? lanInfo?.deviceId || "" : "");
+  const recentDevices = isWanMode ? loadRecentDevices() : [];
+  const hasSavedTokenForCurrent =
+    isWanMode && Boolean(defaultDeviceId && localStorage.getItem(`rc:web-resume:${location.origin}:${defaultDeviceId}`));
 
   root.innerHTML = `
     <div class="connect-screen">
@@ -97,12 +150,12 @@ function renderConnectScreen(): void {
           <div class="brand-icon">${icon("devices")}</div>
           <div>
             <h1>RemoteControl</h1>
-            <p>Bilgisayara bağlan</p>
+            <p>${isLanHosted && !isWanMode ? "Yerel ağ bağlantısı" : "Uzaktan bilgisayara bağlan"}</p>
           </div>
         </div>
 
         ${
-          lanInfo && connectMode === "lan"
+          lanInfo && !isWanMode
             ? `<div class="lan-banner">
                 <div>
                   <strong>${escapeHtml(lanInfo.hostName)}</strong><br/>
@@ -113,49 +166,93 @@ function renderConnectScreen(): void {
             : ""
         }
 
-        <div class="seg">
-          <button type="button" data-cmode="lan" class="${connectMode === "lan" ? "active" : ""}">Yerel ağ</button>
-          <button type="button" data-cmode="wan" class="${connectMode === "wan" ? "active" : ""}">İnternet</button>
-        </div>
-
         ${
-          connectMode === "lan"
+          isWanMode
             ? `<div class="field">
-                <label>Bilgisayar adresi</label>
-                <input id="in-lan-url" type="text" value="${escapeHtml(defaultLanUrl)}" placeholder="http://192.168.1.42:48210" required />
-              </div>`
-            : `<div class="field">
                 <label>Cihaz Kodu</label>
-                <input id="in-device-id" type="text" value="${escapeHtml(defaultDeviceId)}" placeholder="RC7X-94KP" required />
-              </div>
-              <div class="field">
-                <label>Sunucu adresi</label>
-                <input id="in-signal-url" type="text" value="${escapeHtml(defaultSignalUrl)}" placeholder="https://remotecontrol-signal.workers.dev" required />
+                <input id="in-device-id" type="text" value="${escapeHtml(defaultDeviceId)}" placeholder="RC7X-94KP" autocomplete="off" autocapitalize="characters" spellcheck="false" inputmode="text" required />
               </div>`
+            : ""
         }
 
         <div class="field">
-          <label>Erişim Şifresi</label>
-          <input id="in-password" type="password" placeholder="Bilgisayarın erişim şifresi" autocomplete="current-password" />
+          <label>Erişim Şifresi${hasSavedTokenForCurrent ? " (kayıtlı oturum varsa boş bırakabilirsiniz)" : ""}</label>
+          <div class="pass-wrap">
+            <input id="in-password" type="${showPassword ? "text" : "password"}" placeholder="Bilgisayarın erişim şifresi" autocomplete="current-password" />
+            <button type="button" class="pass-toggle" id="btn-toggle-pass" aria-label="Şifreyi göster veya gizle" title="Şifreyi göster veya gizle">${icon("eye")}</button>
+          </div>
         </div>
 
         <button type="submit" class="primary-btn" id="btn-connect">${statusIsError ? "Yeniden bağlan" : "Bağlan"} ${icon("exit")}</button>
         <div role="status" class="status-line ${statusIsError ? "error" : ""}" id="connect-status">${escapeHtml(statusMessage)}</div>
+
+        ${
+          recentDevices.length > 0
+            ? `<div class="recent-wrap">
+                <div class="recent-title">Son bağlanılan bilgisayarlar</div>
+                <div class="recent-list">
+                  ${recentDevices
+                    .map(
+                      (d) => `
+                    <div class="recent-item">
+                      <button type="button" class="recent-btn" data-recent-connect="${escapeHtml(d.deviceId)}">
+                        <strong>${escapeHtml(d.hostName)}</strong>
+                        <span>${escapeHtml(d.deviceId)}</span>
+                      </button>
+                      <button type="button" class="recent-del" data-recent-remove="${escapeHtml(d.deviceId)}" aria-label="Kaldır" title="Kaldır">✕</button>
+                    </div>`,
+                    )
+                    .join("")}
+                </div>
+              </div>`
+            : ""
+        }
       </form>
     </div>
   `;
-  root.querySelectorAll<HTMLInputElement>("input").forEach(input => {
-    if (drafts.has(input.id)) input.value = drafts.get(input.id)!;
-    input.oninput = () => drafts.set(input.id, input.value);
 
-    input.closest(".field")!.querySelector("label")!.htmlFor = input.id;
+  root.querySelectorAll<HTMLInputElement>("input").forEach((input) => {
+    if (drafts.has(input.id)) input.value = drafts.get(input.id)!;
+    input.oninput = () => {
+      if (input.id === "in-device-id") {
+        const formatted = formatDeviceCodeDraft(input.value);
+        if (input.value !== formatted) input.value = formatted;
+      }
+      drafts.set(input.id, input.value);
+    };
+    const label = input.closest(".field")?.querySelector("label");
+    if (label) label.htmlFor = input.id;
   });
-  root.querySelectorAll<HTMLButtonElement>("[data-cmode]").forEach((btn) => {
+
+  const btnTogglePass = document.getElementById("btn-toggle-pass");
+  if (btnTogglePass) {
+    btnTogglePass.onclick = () => {
+      showPassword = !showPassword;
+      const inp = document.getElementById("in-password") as HTMLInputElement | null;
+      if (inp) inp.type = showPassword ? "text" : "password";
+    };
+  }
+
+  root.querySelectorAll<HTMLButtonElement>("[data-recent-connect]").forEach((btn) => {
     btn.onclick = () => {
-      if (peer) stopSession();
-      statusIsError = false;
-      statusMessage = "";
-      connectMode = btn.dataset.cmode as "lan" | "wan";
+      const code = btn.dataset.recentConnect!;
+      const idInput = document.getElementById("in-device-id") as HTMLInputElement | null;
+      if (idInput) {
+        idInput.value = code;
+        drafts.set("in-device-id", code);
+      }
+      const savedToken = localStorage.getItem(`rc:web-resume:${location.origin}:${code}`);
+      if (savedToken) {
+        startSession({ baseUrl: location.origin, deviceId: code, password: "", lanDirect: false });
+      } else {
+        (document.getElementById("in-password") as HTMLInputElement | null)?.focus();
+      }
+    };
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-recent-remove]").forEach((btn) => {
+    btn.onclick = () => {
+      removeRecentDevice(btn.dataset.recentRemove!);
       renderConnectScreen();
     };
   });
@@ -164,14 +261,18 @@ function renderConnectScreen(): void {
   form.onsubmit = (e) => {
     e.preventDefault();
     const password = (document.getElementById("in-password") as HTMLInputElement).value;
-    if (connectMode === "lan") {
-      let baseUrl = (document.getElementById("in-lan-url") as HTMLInputElement).value.trim();
-      if (!/^https?:\/\//i.test(baseUrl)) baseUrl = `http://${baseUrl}`;
-      localStorage.setItem("rc:last-lan-url", baseUrl);
-      startSession({ baseUrl, password, lanDirect: true, deviceId: lanInfo?.deviceId });
+    if (!isWanMode && lanInfo) {
+      startSession({ baseUrl: location.origin, password, lanDirect: true, deviceId: lanInfo.deviceId });
     } else {
-      const deviceId = (document.getElementById("in-device-id") as HTMLInputElement).value.trim();
-      const baseUrl = (document.getElementById("in-signal-url") as HTMLInputElement).value.trim();
+      const rawCode = (document.getElementById("in-device-id") as HTMLInputElement).value;
+      const deviceId = normalizeDeviceId(rawCode);
+      if (!deviceId) {
+        statusIsError = true;
+        statusMessage = "Geçerli bir cihaz kodu girin (örn. RC7X-94KP).";
+        renderConnectScreen();
+        return;
+      }
+      const baseUrl = urlParams.get("signalUrl")?.trim() || location.origin;
       startSession({ baseUrl, deviceId, password, lanDirect: false });
     }
   };
@@ -338,7 +439,9 @@ function mountSessionStage(): HTMLVideoElement {
         ${[
           ["plock", "mouse", "Oyun faresi"], ["game-pad", "pad", "Oyun tuşları"],
           ["hud", "chart", "Performans"], ["kb", "keys", "Klavye"],
-          ["stream", "stream", "Yayın"], ["exit", "exit", "Çıkış"],
+          ["stream", "stream", "Yayın"],
+          ...(document.fullscreenEnabled ? [["full", "full", "Tam ekran"]] : []),
+          ["exit", "exit", "Çıkış"],
         ].map(([id, glyph, label]) => `<button class="bar-btn ${id === "exit" ? "danger" : ""} ${id === "hud" && hudVisible ? "active" : ""}" id="btn-${id}" title="${label}" aria-label="${label}">${icon(glyph as Parameters<typeof icon>[0])}<span>${label}</span></button>`).join("")}
       </div>
 
@@ -464,6 +567,16 @@ function mountSessionStage(): HTMLVideoElement {
       kbInput.value = "";
     }
   };
+  const btnFull = document.getElementById("btn-full");
+  if (btnFull) {
+    btnFull.onclick = () => {
+      if (document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      } else {
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+    };
+  }
   document.getElementById("btn-exit")!.onclick = () => {
     stopSession();
     statusMessage = "";
@@ -529,7 +642,8 @@ function startSession(opts: {
 
   let videoEl: HTMLVideoElement | null = null;
   let pendingStream: MediaStream | undefined;
-  const resumeKey = `rc:web-resume:${opts.baseUrl}:${opts.deviceId || ""}`;
+  const normalizedDeviceId = opts.deviceId ? normalizeDeviceId(opts.deviceId) || opts.deviceId : "";
+  const resumeKey = `rc:web-resume:${opts.baseUrl}:${normalizedDeviceId}`;
   const savedToken = !opts.password ? localStorage.getItem(resumeKey) || undefined : undefined;
 
   const client = new RemotePeerClient({
@@ -561,6 +675,9 @@ function startSession(opts: {
           authenticated = true;
           drafts.delete("in-password");
           if (msg.resumeToken) localStorage.setItem(resumeKey, msg.resumeToken);
+          if (!opts.lanDirect && normalizedDeviceId) {
+            saveRecentDevice(normalizedDeviceId, msg.capabilities?.hostName || normalizedDeviceId);
+          }
           if (msg.screens) screens = msg.screens;
           if (msg.activeScreenId) activeScreenId = msg.activeScreenId;
           if (msg.streamConfig) streamConfig = msg.streamConfig;

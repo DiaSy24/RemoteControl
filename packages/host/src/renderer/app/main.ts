@@ -5,6 +5,7 @@ import {
   STREAM_CODEC_OPTIONS,
   STREAM_FPS_OPTIONS,
   STREAM_SCALE_OPTIONS,
+  normalizeDeviceId,
   type StreamCodec,
   type StreamContentMode,
   type StreamFps,
@@ -17,7 +18,8 @@ type TabId = "overview" | "remote" | "stream" | "system";
 
 const appRoot = document.getElementById("app")!;
 let currentTab: TabId = "overview";
-let qrMode: "lan" | "wan" = "lan";
+let qrMode: "lan" | "wan" = "wan";
+let qrModeInitialized = false;
 let snapshot: DashboardSnapshot | null = null;
 let toastText = "";
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -43,11 +45,10 @@ function createMockSnapshot(): DashboardSnapshot {
     lanPort: 48210,
     lanAddresses: ["192.168.1.42"],
     lanUrl: "http://192.168.1.42:48210",
-    wanEnabled: false,
-    wanStatus: "disabled",
-    wanSignalUrl: "",
-    wanAccessToken: "",
-    wanUrl: "",
+    wanEnabled: true,
+    wanConfigured: true,
+    wanStatus: "online",
+    wanUrl: "https://example.invalid/?deviceId=RC7X-94KP",
     screens: [
       { id: "1", name: "ROG PG279Q (Birincil)", width: 2560, height: 1440, primary: true, refreshRate: 144 },
       { id: "2", name: "Dell U2720Q", width: 1920, height: 1080, primary: false, refreshRate: 60 },
@@ -109,6 +110,12 @@ let revealPassword = false;
 function renderOverview(s: DashboardSnapshot): string {
   const url = qrMode === "lan" ? s.lanUrl : s.wanUrl;
   const pass = s.initialPasswordHint;
+  const wanLabel =
+    s.wanStatus === "online"
+      ? "İnternet hazır"
+      : s.wanEnabled && s.wanConfigured
+        ? "Bağlanıyor…"
+        : "İnternet kapalı";
   return `
     <div class="header-bar">
       <h1>${escapeHtml(s.hostName)}</h1>
@@ -132,12 +139,23 @@ function renderOverview(s: DashboardSnapshot): string {
       </div>
       <div class="qr-wrap">
         <div class="seg">
+          <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet (Telefon)</button>
           <button data-qr-mode="lan" class="${qrMode === "lan" ? "active" : ""}">Yerel ağ</button>
-          <button data-qr-mode="wan" class="${qrMode === "wan" ? "active" : ""}">İnternet</button>
         </div>
-        ${url ? `<div class="qr-box">${renderQrSvg(url)}</div>
-          <button class="address" title="Adresi kopyala" id="btn-copy-url">${escapeHtml(url)} ${icon("copy")}</button>`
-          : `<button data-nav="system">Ağ ayarlarını aç</button>`}
+        ${
+          url
+            ? `<div class="qr-box">${renderQrSvg(url)}</div>
+               ${
+                 qrMode === "wan"
+                   ? `<button class="address" title="Telefon bağlantısını kopyala" id="btn-copy-url">Telefon bağlantısını kopyala ${icon("copy")}</button>
+                      <div class="muted" style="text-align:center;font-size:12px">${escapeHtml(wanLabel)} · QR okutup şifreyi girin</div>`
+                   : `<button class="address" title="Adresi kopyala" id="btn-copy-url">${escapeHtml(url)} ${icon("copy")}</button>`
+               }`
+            : qrMode === "wan" && !s.wanEnabled
+              ? `<div class="muted" style="text-align:center">İnternet üzerinden uzaktan erişim kapalı.</div>
+                 <button class="btn primary sm" id="btn-enable-wan-quick">İnternet erişimini aç</button>`
+              : `<button data-nav="system">Ağ ayarlarını aç</button>`
+        }
       </div>
     </section>
 
@@ -219,35 +237,41 @@ function renderRemote(s: DashboardSnapshot): string {
 
     <div class="grid-2">
       <div class="card">
-        <h2 class="card-title">Adresle bağlan</h2>
-        <div class="field">
-          <label>Bilgisayar Adı</label>
-          <input type="text" id="manual-name" placeholder="Örn. Masaüstü PC" />
-        </div>
-        <div class="row">
-          <div class="field" style="flex:2">
-            <label>Yerel IP adresi</label>
-            <input type="text" id="manual-ip" placeholder="192.168.1.42" />
-          </div>
-          <div class="field" style="flex:1">
-            <label>Port</label>
-            <input type="number" id="manual-port" value="48210" />
-          </div>
-        </div>
+        <h2 class="card-title">Cihaz kodu ile bağlan</h2>
+        <p class="muted" style="margin:0">Karşı bilgisayarın cihaz kodunu girin; aynı ağdaysa yerel ağdan, uzaktaysa internet üzerinden otomatik bağlanır.</p>
         <div class="row">
           <div class="field" style="flex:1">
-            <label>Cihaz Kodu (İnternet için)</label>
-            <input type="text" id="manual-code" placeholder="RC7X-94KP" />
+            <label>Cihaz Kodu</label>
+            <input type="text" id="manual-code" placeholder="RC7X-94KP" autocomplete="off" spellcheck="false" style="text-transform:uppercase" />
           </div>
           <div class="field" style="flex:1">
-            <label>MAC adresi (isteğe bağlı)</label>
-            <input type="text" id="manual-mac" placeholder="AA:BB:CC:DD:EE:FF" />
+            <label>Bilgisayar Adı (isteğe bağlı)</label>
+            <input type="text" id="manual-name" placeholder="Örn. Masaüstü PC" />
           </div>
         </div>
         <div class="row">
           <button class="btn primary" id="btn-manual-connect">Bağlan</button>
           <button class="btn" id="btn-manual-save">Kaydet</button>
         </div>
+        <details>
+          <summary style="cursor:pointer;font-size:13px;color:var(--muted)">Yerel IP / Wake-on-LAN seçenekleri</summary>
+          <div class="fields">
+            <div class="row">
+              <div class="field" style="flex:2">
+                <label>Yerel IP adresi</label>
+                <input type="text" id="manual-ip" placeholder="192.168.1.42" />
+              </div>
+              <div class="field" style="flex:1">
+                <label>Port</label>
+                <input type="number" id="manual-port" value="48210" />
+              </div>
+            </div>
+            <div class="field">
+              <label>MAC adresi (WoL için isteğe bağlı)</label>
+              <input type="text" id="manual-mac" placeholder="AA:BB:CC:DD:EE:FF" />
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="card">
@@ -262,7 +286,7 @@ function renderRemote(s: DashboardSnapshot): string {
                   <div class="list-item">
                     <div>
                       <strong>${escapeHtml(d.name)}</strong>
-                      <div class="muted mono">${escapeHtml(d.lanAddress ? `${d.lanAddress}:${d.lanPort ?? 48210}` : d.deviceId ?? "")}</div>
+                      <div class="muted mono">${escapeHtml(d.deviceId || (d.lanAddress ? `${d.lanAddress}:${d.lanPort ?? 48210}` : ""))}</div>
                     </div>
                     <div class="row">
                       ${d.mac ? `<button class="btn sm" data-wake="${escapeHtml(d.mac)}">WoL</button>` : ""}
@@ -484,8 +508,24 @@ function renderSystem(s: DashboardSnapshot): string {
         </div>
     </div>
       <div class="card">
-        <h2 class="card-title">Ağ</h2>
+        <div class="card-head">
+          <h2 class="card-title">Ağ</h2>
+          <span class="badge ${s.wanStatus === "online" ? "green" : s.wanEnabled && s.wanConfigured ? "cyan" : ""}">${
+            s.wanStatus === "online"
+              ? "İnternet hazır"
+              : s.wanEnabled && s.wanConfigured
+                ? "Bağlanıyor…"
+                : "İnternet kapalı"
+          }</span>
+        </div>
         ${s.lanError ? `<p class="error">${escapeHtml(s.lanError)}</p>` : ""}
+        <div class="switch-row">
+          <div>
+            <div>İnternet Üzerinden Uzaktan Erişim</div>
+            <div class="muted">Cihaz kodu ve telefon QR bağlantısı ile her yerden bağlanılmasını sağlar.</div>
+          </div>
+          <input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} />
+        </div>
         <div class="row">
           <div class="field" style="flex:1">
             <label>Yerel ağ portu</label>
@@ -493,15 +533,6 @@ function renderSystem(s: DashboardSnapshot): string {
           </div>
           <button class="btn" id="btn-save-lan" style="margin-top:18px">Portu kaydet</button>
           <button class="btn" id="btn-firewall" style="margin-top:18px">Güvenlik Duvarı İzni</button>
-        </div>
-        <div class="field">
-          <label>İnternet sunucusu adresi</label>
-          <input type="text" id="input-wan-url" value="${escapeHtml(s.wanSignalUrl)}" placeholder="https://remotecontrol-signal.kullanici.workers.dev" />
-        </div>
-        <div class="row">
-          <input type="password" id="input-wan-token" value="${escapeHtml(s.wanAccessToken)}" placeholder="Erişim anahtarı (isteğe bağlı)" style="flex:1" />
-          <label class="row" style="font-size:12.5px"><input type="checkbox" id="chk-wan-enabled" ${s.wanEnabled ? "checked" : ""} /> Aktif</label>
-          <button class="btn primary sm" id="btn-save-wan">Kaydet</button>
         </div>
       </div>
       <div class="card">
@@ -617,8 +648,8 @@ function render(): void {
           <span>${s.lanRunning ? "Hazır" : s.lanError ? "Hata" : "Kapalı"}</span>
         </div>
         <div class="status-row">
-          <span><span class="dot ${s.wanStatus === "online" ? "green" : s.wanEnabled ? "amber" : "muted"}"></span>İnternet</span>
-          <span>${s.wanStatus === "online" ? "Hazır" : s.wanEnabled ? "Bekliyor" : "Kapalı"}</span>
+          <span><span class="dot ${s.wanStatus === "online" ? "green" : s.wanEnabled && s.wanConfigured ? "amber" : "muted"}"></span>İnternet</span>
+          <span>${s.wanStatus === "online" ? "Hazır" : s.wanEnabled && s.wanConfigured ? "Bağlanıyor" : "Kapalı"}</span>
         </div>
 
         <div class="status-row">
@@ -675,7 +706,14 @@ function bindEvents(s: DashboardSnapshot): void {
   };
 
   const btnCopyUrl = document.getElementById("btn-copy-url");
-  if (btnCopyUrl) btnCopyUrl.onclick = () => copyText(qrMode === "lan" ? s.lanUrl : s.wanUrl, "Adres");
+  if (btnCopyUrl) btnCopyUrl.onclick = () => copyText(qrMode === "lan" ? s.lanUrl : s.wanUrl, qrMode === "wan" ? "Telefon bağlantısı" : "Adres");
+  const btnEnableWanQuick = document.getElementById("btn-enable-wan-quick");
+  if (btnEnableWanQuick) {
+    btnEnableWanQuick.onclick = async () => {
+      await api?.setWanSettings({ enabled: true });
+      showToast("İnternet üzerinden erişim açıldı");
+    };
+  }
   const btnCopyCode = document.getElementById("btn-copy-code");
   if (btnCopyCode) btnCopyCode.onclick = () => copyText(s.deviceId, "Cihaz kodu");
   const btnCopyPass = document.getElementById("btn-copy-pass");
@@ -720,25 +758,33 @@ function bindEvents(s: DashboardSnapshot): void {
     };
   });
 
-  const readManual = () => ({
-    name: (document.getElementById("manual-name") as HTMLInputElement)?.value.trim() || "Uzak Bilgisayar",
-    lanAddress: (document.getElementById("manual-ip") as HTMLInputElement)?.value.trim() || undefined,
-    lanPort: Number((document.getElementById("manual-port") as HTMLInputElement)?.value || 48210),
-    deviceId: (document.getElementById("manual-code") as HTMLInputElement)?.value.trim() || undefined,
-    mac: (document.getElementById("manual-mac") as HTMLInputElement)?.value.trim() || undefined,
-  });
+  const readManual = () => {
+    const rawCode = (document.getElementById("manual-code") as HTMLInputElement)?.value.trim() || "";
+    const normalized = rawCode ? normalizeDeviceId(rawCode) : "";
+    return {
+      name: (document.getElementById("manual-name") as HTMLInputElement)?.value.trim() || normalized || "Uzak Bilgisayar",
+      lanAddress: (document.getElementById("manual-ip") as HTMLInputElement)?.value.trim() || undefined,
+      lanPort: Number((document.getElementById("manual-port") as HTMLInputElement)?.value || 48210),
+      deviceId: normalized || undefined,
+      rawCode,
+      mac: (document.getElementById("manual-mac") as HTMLInputElement)?.value.trim() || undefined,
+    };
+  };
 
   const btnManualConnect = document.getElementById("btn-manual-connect");
   if (btnManualConnect) {
-    btnManualConnect.onclick = () => {
+    btnManualConnect.onclick = async () => {
       const t = readManual();
-      if (!t.lanAddress && !t.deviceId) return showToast("IP adresi veya cihaz kodu girin.");
-      if (!t.lanAddress && !s.wanSignalUrl) return showToast("Ayarlardan internet sunucusu ekleyin.");
-      void api?.openViewer({
-        ...t,
-        signalUrl: t.lanAddress ? undefined : s.wanSignalUrl,
-        accessToken: t.lanAddress ? undefined : s.wanAccessToken,
+      if (!t.lanAddress && !t.deviceId) {
+        return showToast(t.rawCode ? "Geçerli bir cihaz kodu girin (örn. RC7X-94KP)." : "Cihaz kodu veya yerel IP girin.");
+      }
+      const res = await api?.openViewer({
+        name: t.name,
+        lanAddress: t.lanAddress,
+        lanPort: t.lanPort,
+        deviceId: t.deviceId,
       });
+      if (res && !res.ok && res.error) showToast(res.error);
     };
   }
 
@@ -746,23 +792,32 @@ function bindEvents(s: DashboardSnapshot): void {
   if (btnManualSave) {
     btnManualSave.onclick = async () => {
       const target = readManual();
-      if (!target.lanAddress && !target.deviceId) return showToast("IP adresi veya cihaz kodu girin.");
-      await api?.saveDevice(target);
+      if (!target.lanAddress && !target.deviceId) {
+        return showToast(target.rawCode ? "Geçerli bir cihaz kodu girin." : "Cihaz kodu veya yerel IP girin.");
+      }
+      await api?.saveDevice({
+        name: target.name,
+        lanAddress: target.lanAddress,
+        lanPort: target.lanPort,
+        deviceId: target.deviceId,
+        mac: target.mac,
+      });
       showToast("Cihaz kaydedildi");
     };
   }
 
   appRoot.querySelectorAll<HTMLButtonElement>("[data-connect-saved]").forEach((btn) => {
-    btn.onclick = () => {
+    btn.onclick = async () => {
       const dev = s.savedDevices.find((d) => d.id === btn.dataset.connectSaved);
-      if (dev && !dev.lanAddress && !dev.signalUrl && !s.wanSignalUrl) {
-        return showToast("Ayarlardan internet sunucusu ekleyin.");
-      }
-      if (dev) void api?.openViewer({
-        ...dev,
-        signalUrl: dev.signalUrl || s.wanSignalUrl,
-        accessToken: !dev.lanAddress && (!dev.signalUrl || dev.signalUrl === s.wanSignalUrl) ? s.wanAccessToken : undefined,
+      if (!dev) return;
+      const res = await api?.openViewer({
+        name: dev.name,
+        lanAddress: dev.lanAddress,
+        lanPort: dev.lanPort,
+        deviceId: dev.deviceId,
+        signalUrl: dev.signalUrl,
       });
+      if (res && !res.ok && res.error) showToast(res.error);
     };
   });
 
@@ -833,14 +888,11 @@ function bindEvents(s: DashboardSnapshot): void {
     };
   }
 
-  const btnSaveWan = document.getElementById("btn-save-wan");
-  if (btnSaveWan) {
-    btnSaveWan.onclick = async () => {
-      const signalUrl = (document.getElementById("input-wan-url") as HTMLInputElement).value;
-      const accessToken = (document.getElementById("input-wan-token") as HTMLInputElement).value;
-      const enabled = (document.getElementById("chk-wan-enabled") as HTMLInputElement).checked;
-      await api?.setWanSettings({ enabled, signalUrl, accessToken });
-      showToast("İnternet sinyalizasyon ayarları kaydedildi");
+  const chkWan = document.getElementById("chk-wan-enabled") as HTMLInputElement | null;
+  if (chkWan) {
+    chkWan.onchange = async () => {
+      await api?.setWanSettings({ enabled: chkWan.checked });
+      showToast(chkWan.checked ? "İnternet üzerinden erişim açıldı" : "İnternet üzerinden erişim kapatıldı");
     };
   }
 
@@ -900,6 +952,10 @@ function bindEvents(s: DashboardSnapshot): void {
 async function boot(): Promise<void> {
   if (window.rc) {
     snapshot = await window.rc.getSnapshot();
+    if (!qrModeInitialized && snapshot) {
+      qrMode = snapshot.wanConfigured && snapshot.wanEnabled ? "wan" : "lan";
+      qrModeInitialized = true;
+    }
     window.rc.onSnapshot((next) => {
       snapshot = next;
       const active = document.activeElement;

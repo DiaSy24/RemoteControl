@@ -151,7 +151,25 @@ function setVersion(file, version) {
   writeFileSync(file, text.replace(/("version":\s*")[^"]+(")/, `$1${version}$2`));
 }
 
+function readDotEnvSignalUrl() {
+  if (process.env.RC_SIGNAL_URL?.trim()) return process.env.RC_SIGNAL_URL.trim();
+  const envFile = join(root, ".env");
+  if (!existsSync(envFile)) return "";
+  for (const line of readFileSync(envFile, "utf-8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const match = trimmed.match(/^RC_SIGNAL_URL\s*=\s*(.+)$/);
+    if (match) return match[1].trim().replace(/^["']|["']$/g, "");
+  }
+  return "";
+}
+
 // ---- preflight checks ----
+
+const embeddedSignalUrl = readDotEnvSignalUrl();
+if (!embeddedSignalUrl) {
+  fail("Kök dizindeki .env dosyasında (veya ortamda) RC_SIGNAL_URL tanımlı değil. Gömülü Cloudflare adresi olmadan yayın yapılamaz.");
+}
 
 if (!dry && out("git", ["status", "--porcelain"])) {
   fail("Git ağacında commit edilmemiş değişiklikler var. Önce commit edin (veya Guncelle-ve-Yayinla.bat kullanın).");
@@ -232,6 +250,9 @@ try {
   run("npm", ["run", "typecheck"]);
   run("npm", ["run", "test"]);
   run("npm", ["run", "build:web"]);
+  if (!dry) {
+    run("npm", ["run", "deploy:signal"]);
+  }
   run("npm", ["run", "build:host"]);
   run("npx", ["electron-builder", "--win", "--publish", "never"], { cwd: hostDir });
   writeLatestYml(releaseDir, version);

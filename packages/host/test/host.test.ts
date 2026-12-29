@@ -1,10 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WebSocket } from "ws";
 import {
+  CURRENT_CONFIG_VERSION,
   createDefaultConfig,
   hashSecret,
+  initConfigStore,
   issueResumeToken,
+  resolveEffectiveSignalUrl,
   verifyPassword,
   verifyResumeToken,
   verifySecret,
@@ -133,5 +139,43 @@ test("LanServer remains offline after a port conflict and can retry", async () =
   } finally {
     await occupied.stop();
     await server.stop();
+  }
+});
+
+test("config enables WAN by default, migrates v1 configs, and never persists embedded URL", () => {
+  const prevEnv = process.env.RC_SIGNAL_URL;
+  process.env.RC_SIGNAL_URL = "https://signal.example.test/";
+  const dir = mkdtempSync(join(tmpdir(), "rc-cfg-"));
+  try {
+    const def = createDefaultConfig();
+    assert.equal(def.configVersion, CURRENT_CONFIG_VERSION);
+    assert.equal(def.wan.enabled, true);
+    assert.equal(def.wan.signalUrl, "");
+    assert.equal(resolveEffectiveSignalUrl(def), "https://signal.example.test");
+
+    // Simulate legacy v1 config on disk with wan.enabled = false
+    const cfgPath = join(dir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        deviceId: "ABCD-1234",
+        wan: { enabled: false, signalUrl: "", accessToken: "" },
+      }),
+      "utf8",
+    );
+
+    const migrated = initConfigStore(dir);
+    assert.equal(migrated.configVersion, CURRENT_CONFIG_VERSION);
+    assert.equal(migrated.wan.enabled, true);
+    assert.equal(migrated.wan.signalUrl, "");
+    assert.equal(resolveEffectiveSignalUrl(migrated), "https://signal.example.test");
+
+    // Ensure embedded signal URL is never written to disk
+    const onDisk = readFileSync(cfgPath, "utf8");
+    assert.equal(onDisk.includes("signal.example.test"), false);
+  } finally {
+    if (prevEnv === undefined) delete process.env.RC_SIGNAL_URL;
+    else process.env.RC_SIGNAL_URL = prevEnv;
+    rmSync(dir, { recursive: true, force: true });
   }
 });

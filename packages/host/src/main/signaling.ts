@@ -5,7 +5,7 @@
  */
 
 import { WebSocket } from "ws";
-import type { SignalMessage } from "@remotecontrol/shared";
+import { normalizeDeviceId, type SignalMessage } from "@remotecontrol/shared";
 
 export type WanStatus = "disabled" | "connecting" | "online" | "reconnecting" | "error";
 
@@ -30,7 +30,7 @@ export class WanSignalingClient {
   configure(opts: { enabled: boolean; signalUrl: string; deviceId: string; accessToken: string }): void {
     this.stop();
     this.signalUrl = opts.signalUrl.trim().replace(/\/+$/, "");
-    this.deviceId = opts.deviceId;
+    this.deviceId = normalizeDeviceId(opts.deviceId) || opts.deviceId.trim();
     this.accessToken = opts.accessToken.trim();
 
     if (!opts.enabled || !this.signalUrl) {
@@ -71,6 +71,7 @@ export class WanSignalingClient {
     try {
       const httpBase = this.signalUrl.replace(/^ws/i, "http");
       const url = new URL(`${httpBase}/api/ice`);
+      if (this.deviceId) url.searchParams.set("deviceId", this.deviceId);
       if (this.accessToken) url.searchParams.set("token", this.accessToken);
       const res = await fetch(url);
       if (!res.ok) return [];

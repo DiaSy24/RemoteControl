@@ -3,6 +3,7 @@ import {
   DATA_CHANNEL_INPUT_MOVE,
   DATA_CHANNEL_INPUT_STATE,
   encodeInput,
+  normalizeDeviceId,
   type ClientControlMessage,
   type HostControlMessage,
   type InputEvent,
@@ -50,11 +51,13 @@ export class RemotePeerClient {
 
     const httpBase = opts.baseUrl.replace(/\/+$/, "");
     const wsBase = httpBase.replace(/^http/i, "ws");
+    const normalizedId = opts.deviceId ? normalizeDeviceId(opts.deviceId) || opts.deviceId.trim() : "";
 
     let iceServers: RTCIceServer[] = [];
     if (!this.lanDirect) {
       try {
         const iceUrl = new URL(`${httpBase}/api/ice`);
+        if (normalizedId) iceUrl.searchParams.set("deviceId", normalizedId);
         if (opts.accessToken) iceUrl.searchParams.set("token", opts.accessToken);
         const res = await fetch(iceUrl);
         if (res.ok) {
@@ -70,10 +73,10 @@ export class RemotePeerClient {
     if (this.closed) return;
     const wsUrl = new URL(`${wsBase}/ws`);
     wsUrl.searchParams.set("role", "client");
-    if (opts.deviceId) wsUrl.searchParams.set("deviceId", opts.deviceId);
+    if (normalizedId) wsUrl.searchParams.set("deviceId", normalizedId);
     if (opts.accessToken) wsUrl.searchParams.set("token", opts.accessToken);
 
-    this.callbacks.onStatus("connecting", this.lanDirect ? "LAN doğrudan bağlanılıyor..." : "Sinyal sunucusuna bağlanılıyor...");
+    this.callbacks.onStatus("connecting", this.lanDirect ? "Yerel ağa doğrudan bağlanılıyor..." : "Bilgisayar aranıyor...");
     const ws = new WebSocket(wsUrl.toString());
     this.ws = ws;
 
@@ -87,7 +90,12 @@ export class RemotePeerClient {
       }
 
       if (msg.type === "host-offline") {
-        this.callbacks.onStatus("offline", "Uzak bilgisayar çevrimdışı");
+        this.callbacks.onStatus("offline", "Uzak bilgisayar çevrimdışı veya RemoteControl kapalı");
+        return;
+      }
+
+      if (msg.type === "host-online") {
+        this.callbacks.onStatus("connecting", "Bilgisayar bulundu, doğrulama bekleniyor...");
         return;
       }
 

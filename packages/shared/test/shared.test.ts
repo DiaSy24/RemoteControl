@@ -5,6 +5,7 @@ import {
   encodeInput,
   GamepadButtonMask,
   MouseButtonCode,
+  normalizeDeviceId,
   orderVideoCodecs,
   resolveStreamProfile,
   sanitizeStreamConfig,
@@ -136,4 +137,14 @@ test("tuneVideoSdp and tuneAudioSdp inject bitrate & low-latency Opus params", (
   const tunedAll = tuneAudioSdp(tunedVideo, { bitrateKbps: 192, stereo: true });
   assert.ok(tunedAll.includes("stereo=1;sprop-stereo=1"));
   assert.ok(tunedAll.includes("maxaveragebitrate=192000"));
+});
+
+test("normalizeDeviceId formats codes and rejects invalid inputs", () => {
+  assert.equal(normalizeDeviceId("rc7x94kp"), "RC7X-94KP");
+  assert.equal(normalizeDeviceId("  rc7x-94kp  "), "RC7X-94KP");
+  assert.equal(normalizeDeviceId("RC7X 94KP"), "RC7X-94KP");
+  assert.equal(normalizeDeviceId("MYHOST123"), "MYHOST123");
+  assert.equal(normalizeDeviceId("ab"), "");
+  assert.equal(normalizeDeviceId("   "), "");
+  assert.equal(normalizeDeviceId("A".repeat(40)), "");
 });

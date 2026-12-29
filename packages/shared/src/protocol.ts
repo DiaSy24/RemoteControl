@@ -39,3 +39,17 @@ export interface DiscoveredHost {
 
 export const DEFAULT_LAN_PORT = 48210;
 export const DEFAULT_DISCOVERY_PORT = 48211;
+
+/**
+ * Normalizes a device code (e.g. "rc7x 94kp" -> "RC7X-94KP").
+ * Returns empty string if the input is invalid or outside safe bounds.
+ */
+export function normalizeDeviceId(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  const compact = cleaned.replace(/-/g, "");
+  if (compact.length < 4 || compact.length > 32) return "";
+  if (compact.length === 8) {
+    return `${compact.slice(0, 4)}-${compact.slice(4)}`;
+  }
+  return cleaned.replace(/-{2,}/g, "-").replace(/^-|-$/g, "");
+}

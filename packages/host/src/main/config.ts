@@ -27,6 +27,7 @@ export interface ResumeTokenEntry {
 }
 
 export interface HostConfig {
+  configVersion?: number;
   deviceId: string;
   hostName: string;
   passwordHash: string;
@@ -62,6 +63,21 @@ export interface HostConfig {
 }
 
 export const DEFAULT_BLACKOUT_HOTKEY = "Ctrl+Alt+B";
+export const CURRENT_CONFIG_VERSION = 2;
+
+declare const __EMBEDDED_SIGNAL_URL__: string | undefined;
+
+export function getEmbeddedSignalUrl(): string {
+  const fromDefine =
+    typeof __EMBEDDED_SIGNAL_URL__ === "string" ? __EMBEDDED_SIGNAL_URL__ : "";
+  const fromEnv = process.env.RC_SIGNAL_URL ?? "";
+  return (fromDefine || fromEnv).trim().replace(/\/+$/, "");
+}
+
+export function resolveEffectiveSignalUrl(cfg: HostConfig = loadConfig()): string {
+  const custom = cfg.wan.signalUrl.trim().replace(/\/+$/, "");
+  return custom || getEmbeddedSignalUrl();
+}
 
 const DEVICE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -106,6 +122,7 @@ export function createDefaultConfig(): HostConfig {
   const initialPassword = generateRandomPassword();
   const { hash, salt } = hashSecret(initialPassword);
   return {
+    configVersion: CURRENT_CONFIG_VERSION,
     deviceId: generateDeviceId(),
     hostName: hostname(),
     passwordHash: hash,
@@ -120,7 +137,7 @@ export function createDefaultConfig(): HostConfig {
       discoveryEnabled: true,
     },
     wan: {
-      enabled: false,
+      enabled: true,
       signalUrl: "",
       accessToken: "",
     },
@@ -144,6 +161,7 @@ let cachedConfig: HostConfig | null = null;
 let configFilePath = "";
 
 export function initConfigStore(userDataDir: string): HostConfig {
+  cachedConfig = null;
   configFilePath = join(userDataDir, "config.json");
   return loadConfig();
 }
@@ -162,17 +180,29 @@ export function loadConfig(): HostConfig {
   }
   try {
     const raw = JSON.parse(readFileSync(configFilePath, "utf8")) as Partial<HostConfig>;
+    const prevVersion = typeof raw.configVersion === "number" ? raw.configVersion : 1;
+    const mergedWan = { ...fallback.wan, ...(raw.wan ?? {}) };
+    let migrated = false;
+    if (prevVersion < CURRENT_CONFIG_VERSION) {
+      // Auto-enable built-in Cloudflare signaling for existing installs with no custom server.
+      if (!mergedWan.signalUrl.trim()) {
+        mergedWan.enabled = true;
+      }
+      migrated = true;
+    }
     cachedConfig = {
       ...fallback,
       ...raw,
+      configVersion: CURRENT_CONFIG_VERSION,
       stream: sanitizeStreamConfig(raw.stream),
       lan: { ...fallback.lan, ...(raw.lan ?? {}) },
-      wan: { ...fallback.wan, ...(raw.wan ?? {}) },
+      wan: mergedWan,
       blackout: { ...fallback.blackout, ...(raw.blackout ?? {}) },
       update: { ...fallback.update, ...(raw.update ?? {}) },
       resumeTokens: Array.isArray(raw.resumeTokens) ? raw.resumeTokens : [],
       savedDevices: Array.isArray(raw.savedDevices) ? raw.savedDevices : [],
     };
+    if (migrated) saveConfig(cachedConfig);
   } catch {
     cachedConfig = fallback;
     saveConfig(cachedConfig);

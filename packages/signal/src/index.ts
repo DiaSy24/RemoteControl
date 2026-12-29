@@ -1,3 +1,4 @@
+import { normalizeDeviceId } from "@remotecontrol/shared";
 export { Room } from "./room.js";
 
 export interface Env {
@@ -6,11 +7,14 @@ export interface Env {
   ACCESS_TOKEN?: string;
   TURN_KEY_ID?: string;
   TURN_KEY_API_TOKEN?: string;
+  TURN_KEY_SECRET?: string;
 }
 
 const FALLBACK_ICE: RTCIceServer[] = [
   { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
 ];
+
+const TURN_TTL_SECONDS = 3600;
 
 function corsHeaders(request: Request): Record<string, string> {
   return {
@@ -28,26 +32,58 @@ function checkToken(request: Request, env: Env): boolean {
   return queryToken === env.ACCESS_TOKEN || auth === env.ACCESS_TOKEN;
 }
 
-async function fetchTurnCredentials(env: Env): Promise<RTCIceServer[]> {
-  if (!env.TURN_KEY_ID || !env.TURN_KEY_API_TOKEN) {
+function sanitizeTurnIceServers(raw: RTCIceServer | RTCIceServer[]): RTCIceServer[] {
+  const list = Array.isArray(raw) ? raw : [raw];
+  const cleaned: RTCIceServer[] = [];
+
+  for (const entry of list) {
+    if (!entry || !entry.urls) continue;
+    const urls = (Array.isArray(entry.urls) ? entry.urls : [entry.urls]).filter(
+      (u) => typeof u === "string" && !u.includes(":53?") && !u.endsWith(":53"),
+    );
+    if (urls.length === 0) continue;
+    cleaned.push({ ...entry, urls });
+  }
+
+  return cleaned.length > 0 ? cleaned : FALLBACK_ICE;
+}
+
+async function fetchTurnCredentials(env: Env, deviceId: string): Promise<RTCIceServer[]> {
+  const keyId = env.TURN_KEY_ID?.trim();
+  const apiToken = (env.TURN_KEY_API_TOKEN || env.TURN_KEY_SECRET)?.trim();
+  if (!keyId || !apiToken) {
     return FALLBACK_ICE;
   }
+
+  // Only issue TURN credentials when a real host is currently online in that device room
+  // so anonymous internet scanners cannot burn TURN bandwidth quota.
+  try {
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(deviceId));
+    const statusRes = await stub.fetch("https://room.internal/has-host");
+    const status = (await statusRes.json().catch(() => null)) as { online?: boolean } | null;
+    if (!status?.online) {
+      return FALLBACK_ICE;
+    }
+  } catch {
+    return FALLBACK_ICE;
+  }
+
   try {
     const res = await fetch(
-      `https://rtc.live.cloudflare.com/v1/turn/keys/${env.TURN_KEY_ID}/credentials/generate-ice-servers`,
+      `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
       {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+          Authorization: `Bearer ${apiToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ ttl: 86400 }),
+        body: JSON.stringify({ ttl: TURN_TTL_SECONDS }),
       },
     );
     if (!res.ok) return FALLBACK_ICE;
     const data = (await res.json()) as { iceServers?: RTCIceServer | RTCIceServer[] };
     if (!data.iceServers) return FALLBACK_ICE;
-    return Array.isArray(data.iceServers) ? data.iceServers : [data.iceServers];
+    return sanitizeTurnIceServers(data.iceServers);
   } catch {
     return FALLBACK_ICE;
   }
@@ -62,8 +98,11 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/api/health") {
+      const turnConfigured = Boolean(
+        env.TURN_KEY_ID?.trim() && (env.TURN_KEY_API_TOKEN || env.TURN_KEY_SECRET)?.trim(),
+      );
       return Response.json(
-        { ok: true, service: "remotecontrol-signal", ts: Date.now() },
+        { ok: true, service: "remotecontrol-signal", turn: turnConfigured, ts: Date.now() },
         { headers: corsHeaders(request) },
       );
     }
@@ -72,7 +111,12 @@ export default {
       if (!checkToken(request, env)) {
         return new Response("Unauthorized", { status: 401, headers: corsHeaders(request) });
       }
-      const iceServers = await fetchTurnCredentials(env);
+      const rawDeviceId = url.searchParams.get("deviceId");
+      const deviceId = rawDeviceId ? normalizeDeviceId(rawDeviceId) : "";
+      if (rawDeviceId !== null && !deviceId) {
+        return new Response("Invalid deviceId", { status: 400, headers: corsHeaders(request) });
+      }
+      const iceServers = deviceId ? await fetchTurnCredentials(env, deviceId) : FALLBACK_ICE;
       return Response.json({ iceServers }, { headers: corsHeaders(request) });
     }
 
@@ -80,9 +124,9 @@ export default {
       if (!checkToken(request, env)) {
         return new Response("Unauthorized", { status: 401 });
       }
-      const deviceId = url.searchParams.get("deviceId")?.trim();
+      const deviceId = normalizeDeviceId(url.searchParams.get("deviceId") ?? "");
       if (!deviceId) {
-        return new Response("Missing deviceId", { status: 400 });
+        return new Response("Missing or invalid deviceId", { status: 400 });
       }
       const stub = env.ROOMS.get(env.ROOMS.idFromName(deviceId));
       return stub.fetch(request);
@@ -92,9 +136,9 @@ export default {
       if (!checkToken(request, env)) {
         return new Response("Unauthorized", { status: 401, headers: corsHeaders(request) });
       }
-      const deviceId = url.searchParams.get("deviceId")?.trim();
+      const deviceId = normalizeDeviceId(url.searchParams.get("deviceId") ?? "");
       if (!deviceId) {
-        return new Response("Missing deviceId", { status: 400, headers: corsHeaders(request) });
+        return new Response("Missing or invalid deviceId", { status: 400, headers: corsHeaders(request) });
       }
       const stub = env.ROOMS.get(env.ROOMS.idFromName(deviceId));
       const innerUrl = new URL("/wol", request.url);

@@ -25,7 +25,9 @@
     "electron@43.7.9": true,
     "esbuild@0.21.5": true,
     "esbuild@0.17.19": true,
+    "esbuild@0.28.2": true,
     "koffi@2.16.4": true,
-    "workerd@1.20250718.0": true
+    "workerd@1.20250718.0": true,
+    "workerd@1.20261217.1": true
   }
 }

@@ -22,6 +22,10 @@ export class Room implements DurableObject {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
+    if (url.pathname === "/has-host") {
+      return Response.json({ online: this.state.getWebSockets("host").length > 0 });
+    }
+
     if (url.pathname === "/wol") {
       if (request.method === "PUT") {
         const body = (await request.json().catch(() => null)) as Partial<WolRecord> | null;

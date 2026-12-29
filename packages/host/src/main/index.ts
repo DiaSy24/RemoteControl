@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   DEFAULT_DISCOVERY_PORT,
+  normalizeDeviceId,
   sanitizeStreamConfig,
   type ClientControlMessage,
   type DiscoveredHost,
@@ -29,6 +30,7 @@ import {
   initConfigStore,
   issueResumeToken,
   loadConfig,
+  resolveEffectiveSignalUrl,
   setBlackoutPin,
   setPassword,
   updateConfig,
@@ -135,10 +137,11 @@ function buildSnapshot() {
   const primaryIp = lanAddresses[0] ?? "127.0.0.1";
   const lanRunning = Boolean(lanServer?.port);
   const lanUrl = lanRunning ? `http://${primaryIp}:${lanPort}` : "";
-  const wanBase = cfg.wan.signalUrl.trim().replace(/\/+$/, "");
+  const effectiveWanUrl = resolveEffectiveSignalUrl(cfg);
+  const wanConfigured = Boolean(effectiveWanUrl);
   const wanUrl =
-    cfg.wan.enabled && wanBase
-      ? `${wanBase}/?deviceId=${encodeURIComponent(cfg.deviceId)}`
+    cfg.wan.enabled && effectiveWanUrl
+      ? `${effectiveWanUrl}/?deviceId=${encodeURIComponent(cfg.deviceId)}`
       : "";
 
   return {
@@ -152,9 +155,8 @@ function buildSnapshot() {
     lanAddresses,
     lanUrl,
     wanEnabled: cfg.wan.enabled,
+    wanConfigured,
     wanStatus,
-    wanSignalUrl: cfg.wan.signalUrl,
-    wanAccessToken: cfg.wan.accessToken,
     wanUrl,
     screens,
     activeScreenId,
@@ -348,9 +350,10 @@ async function restartNetworking(): Promise<void> {
     lanDiscovery.start();
   }
 
+  const effectiveSignalUrl = resolveEffectiveSignalUrl(cfg);
   wanClient?.configure({
-    enabled: cfg.wan.enabled,
-    signalUrl: cfg.wan.signalUrl,
+    enabled: cfg.wan.enabled && Boolean(effectiveSignalUrl),
+    signalUrl: effectiveSignalUrl,
     deviceId: cfg.deviceId,
     accessToken: cfg.wan.accessToken,
   });
@@ -436,18 +439,13 @@ function registerIpc(): void {
     },
   );
 
-  ipcMain.handle(
-    "rc:set-wan",
-    async (_e, opts: { enabled: boolean; signalUrl: string; accessToken: string }) => {
-      updateConfig((c) => {
-        c.wan.enabled = opts.enabled;
-        c.wan.signalUrl = opts.signalUrl.trim();
-        c.wan.accessToken = opts.accessToken.trim();
-      });
-      await restartNetworking();
-      return { ok: true };
-    },
-  );
+  ipcMain.handle("rc:set-wan", async (_e, opts: { enabled: boolean }) => {
+    updateConfig((c) => {
+      c.wan.enabled = Boolean(opts.enabled);
+    });
+    await restartNetworking();
+    return { ok: true };
+  });
 
   ipcMain.handle("rc:firewall-rules", () => {
     const cfg = loadConfig();
@@ -534,14 +532,55 @@ function registerIpc(): void {
   });
 
   ipcMain.handle("rc:open-viewer", (_e, target) => {
-    openViewerWindow(target, PRELOAD_PATH, RENDERER_DIR);
+    const cfg = loadConfig();
+    const normalizedId = target.deviceId ? normalizeDeviceId(target.deviceId) : "";
+    let resolved = { ...target, deviceId: normalizedId || target.deviceId };
+
+    // Smart hybrid routing: if the target deviceId is already on the same LAN, use LAN direct (<1 ms).
+    if (!resolved.lanAddress && normalizedId) {
+      const lanMatch = discoveredHosts.find(
+        (h) => normalizeDeviceId(h.deviceId) === normalizedId,
+      );
+      if (lanMatch) {
+        resolved = {
+          ...resolved,
+          name:
+            resolved.name && resolved.name !== "Uzak Bilgisayar"
+              ? resolved.name
+              : lanMatch.hostName,
+          lanAddress: lanMatch.address,
+          lanPort: lanMatch.lanPort,
+        };
+      }
+    }
+
+    if (!resolved.lanAddress) {
+      const signalUrl = resolved.signalUrl || resolveEffectiveSignalUrl(cfg);
+      if (!signalUrl) {
+        return { ok: false, error: "İnternet bağlantı servisi bu derlemede yapılandırılmamış." };
+      }
+      resolved = {
+        ...resolved,
+        signalUrl,
+        accessToken: resolved.accessToken || cfg.wan.accessToken || undefined,
+      };
+    }
+
+    openViewerWindow(resolved, PRELOAD_PATH, RENDERER_DIR);
+    return { ok: true };
   });
 
   ipcMain.handle("rc:save-device", (_e, device) => {
     updateConfig((c) => {
       const id = device.id || randomUUID();
       const idx = c.savedDevices.findIndex((d) => d.id === id);
-      const next = { ...device, id, lastConnectedAt: Date.now() };
+      const normalizedId = device.deviceId ? normalizeDeviceId(device.deviceId) : undefined;
+      const next = {
+        ...device,
+        id,
+        deviceId: normalizedId || device.deviceId,
+        lastConnectedAt: Date.now(),
+      };
       if (idx >= 0) c.savedDevices[idx] = next;
       else c.savedDevices.unshift(next);
     });
