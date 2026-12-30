@@ -1,7 +1,7 @@
 {
   "name": "@remotecontrol/host",
   "private": true,
-  "version": "1.0.10",
+  "version": "1.0.11",
   "productName": "RemoteControl",
   "description": "Yüksek performanslı, düşük gecikmeli uzaktan kontrol ve oyun akışı",
   "type": "module",
