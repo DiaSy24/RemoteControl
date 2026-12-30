@@ -9,6 +9,7 @@ import {
   screen,
   session,
 } from "electron";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -156,6 +157,8 @@ function getCapabilities(lanDirect = true): HostCapabilities {
     gamepadBackend: gamepadInjector.backend,
     gamepadKeyProfile: gamepadInjector.currentKeyProfile,
     vigemAvailable: gamepadInjector.isVigemAvailable,
+    gamepadTargetPlugged: gamepadInjector.isTargetPlugged,
+    gamepadLastError: gamepadInjector.lastVigemError,
     clipboardSync: cfg.clipboardSync,
     blackoutSupported: process.platform === "win32",
     lanDirect,
@@ -212,6 +215,8 @@ function buildSnapshot() {
     autostart: getAutoStartEnabled(),
     startMinimized: cfg.startMinimized,
     runAsAdmin: cfg.runAsAdmin,
+    alwaysPlugXboxController: cfg.alwaysPlugXboxController,
+    gamepadDiagnostics: gamepadInjector.getDiagnostics(),
     connectedClients: [...connectedPeers.values()],
     discoveredHosts,
     savedDevices: cfg.savedDevices,
@@ -633,28 +638,70 @@ function registerIpc(): void {
     const res = await installVigemBusDriver();
     const backend = gamepadInjector.reconnectVigem();
     const vigemAvailable = gamepadInjector.isVigemAvailable;
+    const gamepadTargetPlugged = gamepadInjector.isTargetPlugged;
+    const gamepadLastError = gamepadInjector.lastVigemError;
     sendControlToPeers({
       type: "gamepad-backend",
       backend,
       vigemAvailable,
+      gamepadTargetPlugged,
+      gamepadLastError,
       keyProfile: gamepadInjector.currentKeyProfile,
     });
     pushSnapshot();
-    return { ...res, backend, vigemAvailable };
+    return { ...res, backend, vigemAvailable, gamepadTargetPlugged, gamepadLastError };
   });
 
   ipcMain.handle("rc:reconnect-vigem", () => {
     const backend = gamepadInjector.reconnectVigem();
     const vigemAvailable = gamepadInjector.isVigemAvailable;
+    const gamepadTargetPlugged = gamepadInjector.isTargetPlugged;
+    const gamepadLastError = gamepadInjector.lastVigemError;
     sendControlToPeers({
       type: "gamepad-backend",
       backend,
       vigemAvailable,
+      gamepadTargetPlugged,
+      gamepadLastError,
       keyProfile: gamepadInjector.currentKeyProfile,
     });
     pushSnapshot();
-    return { backend, vigemAvailable };
+    return { backend, vigemAvailable, gamepadTargetPlugged, gamepadLastError };
   });
+
+  ipcMain.handle("rc:set-always-plug-xbox", (_e, enabled: boolean) => {
+    const next = Boolean(enabled);
+    updateConfig((c) => {
+      c.alwaysPlugXboxController = next;
+    });
+    gamepadInjector.setAlwaysPlugVigem(next);
+    sendControlToPeers({
+      type: "gamepad-backend",
+      backend: gamepadInjector.backend,
+      vigemAvailable: gamepadInjector.isVigemAvailable,
+      gamepadTargetPlugged: gamepadInjector.isTargetPlugged,
+      gamepadLastError: gamepadInjector.lastVigemError,
+      keyProfile: gamepadInjector.currentKeyProfile,
+    });
+    pushSnapshot();
+    return gamepadInjector.getDiagnostics();
+  });
+
+  ipcMain.handle("rc:open-joy-cpl", () => {
+    if (process.platform !== "win32") return { ok: false, error: "Yalnızca Windows'ta kullanılabilir." };
+    try {
+      const child = spawn("rundll32.exe", ["shell32.dll,Control_RunDLL", "joy.cpl"], {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
+  ipcMain.handle("rc:get-gamepad-diagnostics", () => gamepadInjector.getDiagnostics());
 
   ipcMain.handle("rc:check-updates", async () => {
     await updater?.check();
@@ -933,6 +980,8 @@ function registerIpc(): void {
             type: "gamepad-backend",
             backend,
             vigemAvailable: gamepadInjector.isVigemAvailable,
+            gamepadTargetPlugged: gamepadInjector.isTargetPlugged,
+            gamepadLastError: gamepadInjector.lastVigemError,
             keyProfile: gamepadInjector.currentKeyProfile,
           };
         }
@@ -1067,7 +1116,7 @@ async function bootstrap(): Promise<void> {
   }
 
   inputInjector = new InputInjector(() => effectiveScreenId(loadConfig().activeScreenId));
-  gamepadInjector = new GamepadInjector();
+  gamepadInjector = new GamepadInjector({ alwaysPlugVigem: cfg.alwaysPlugXboxController });
   clipboardSync = new ClipboardSync((text, originId) => {
     sendControlToPeers({ type: "clipboard-sync", text, originId });
   });

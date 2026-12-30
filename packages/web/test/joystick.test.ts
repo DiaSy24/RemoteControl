@@ -16,6 +16,7 @@ import {
   formatControlBindingBadge,
   getControlXboxBindingKey,
   removeControlFromList,
+  resetBuiltinProfile,
   resizeControl,
 } from "../src/joystick-layout.ts";
 import {
@@ -111,6 +112,17 @@ test("applyXboxRacingMapping switches between Modern (RT/LT) and Classic NFS (A/
   assert.equal(getControlXboxBindingKey(rebound), "b");
   assert.equal(rebound.kind, "gamepad-button");
   assert.equal(rebound.buttonMask, GamepadButtonMask.B);
+
+  // resetBuiltinProfile preserves selected xboxRacingMapping for steering-wheel
+  const resetClassic = resetBuiltinProfile("steering-wheel", "classic-nfs")!;
+  assert.equal(getControlXboxBindingKey(resetClassic.controls.find((c) => c.id === "gas")!), "a");
+  assert.equal(getControlXboxBindingKey(resetClassic.controls.find((c) => c.id === "brake")!), "x");
+  assert.equal(getControlXboxBindingKey(resetClassic.controls.find((c) => c.id === "handbrake")!), "lt");
+  assert.equal(getControlXboxBindingKey(resetClassic.controls.find((c) => c.id === "nitro")!), "rt");
+
+  const resetModern = resetBuiltinProfile("steering-wheel", "modern")!;
+  assert.equal(getControlXboxBindingKey(resetModern.controls.find((c) => c.id === "gas")!), "rt");
+  assert.equal(getControlXboxBindingKey(resetModern.controls.find((c) => c.id === "brake")!), "lt");
 });
 
 test("joystick layout addAllXboxControls adds missing Xbox buttons without duplicating existing ones", () => {

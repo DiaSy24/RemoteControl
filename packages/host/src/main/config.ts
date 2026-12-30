@@ -57,6 +57,7 @@ export interface HostConfig {
   autostart: boolean;
   startMinimized: boolean;
   runAsAdmin: boolean;
+  alwaysPlugXboxController: boolean;
   update: {
     autoCheck: boolean;
   };
@@ -152,6 +153,7 @@ export function createDefaultConfig(): HostConfig {
     autostart: false,
     startMinimized: false,
     runAsAdmin: false,
+    alwaysPlugXboxController: true,
     update: {
       autoCheck: true,
     },

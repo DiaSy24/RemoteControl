@@ -21,6 +21,8 @@ export interface HostCapabilities {
   gamepadBackend: GamepadBackend;
   gamepadKeyProfile?: GamepadKeyProfile;
   vigemAvailable?: boolean;
+  gamepadTargetPlugged?: boolean;
+  gamepadLastError?: number;
   clipboardSync: boolean;
   blackoutSupported: boolean;
   lanDirect: boolean;
@@ -85,6 +87,8 @@ export type HostControlMessage =
       type: "gamepad-backend";
       backend: GamepadBackend;
       vigemAvailable?: boolean;
+      gamepadTargetPlugged?: boolean;
+      gamepadLastError?: number;
       keyProfile?: GamepadKeyProfile;
     }
   | { type: "capture-status"; state: "ok" | "recovering" | "failed"; detail?: string }

@@ -13,6 +13,7 @@ import type {
   StreamConfig,
 } from "@remotecontrol/shared";
 
+import type { GamepadDiagnostics } from "../main/gamepad.js";
 import type { UpdateState } from "../main/updater.js";
 
 export interface DashboardSnapshot {
@@ -39,6 +40,8 @@ export interface DashboardSnapshot {
   autostart: boolean;
   startMinimized: boolean;
   runAsAdmin: boolean;
+  alwaysPlugXboxController: boolean;
+  gamepadDiagnostics?: GamepadDiagnostics;
   connectedClients: Array<{
     peerId: string;
     label: string;
@@ -103,9 +106,21 @@ const api = {
     error?: string;
     backend?: string;
     vigemAvailable?: boolean;
+    gamepadTargetPlugged?: boolean;
+    gamepadLastError?: number;
   }> => ipcRenderer.invoke("rc:install-vigem"),
-  reconnectVigemBus: (): Promise<{ backend: string; vigemAvailable: boolean }> =>
-    ipcRenderer.invoke("rc:reconnect-vigem"),
+  reconnectVigemBus: (): Promise<{
+    backend: string;
+    vigemAvailable: boolean;
+    gamepadTargetPlugged: boolean;
+    gamepadLastError: number;
+  }> => ipcRenderer.invoke("rc:reconnect-vigem"),
+  setAlwaysPlugXbox: (enabled: boolean): Promise<GamepadDiagnostics> =>
+    ipcRenderer.invoke("rc:set-always-plug-xbox", enabled),
+  openJoyCpl: (): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke("rc:open-joy-cpl"),
+  getGamepadDiagnostics: (): Promise<GamepadDiagnostics> =>
+    ipcRenderer.invoke("rc:get-gamepad-diagnostics"),
   disconnectClient: (peerId: string): Promise<void> =>
     ipcRenderer.invoke("rc:disconnect-client", peerId),
   disconnectAll: (): Promise<void> => ipcRenderer.invoke("rc:disconnect-all"),

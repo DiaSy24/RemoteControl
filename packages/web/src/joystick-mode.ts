@@ -88,6 +88,8 @@ export class PhoneJoystickMode {
   private store: JoystickStore = loadJoystickStore();
   private hostBackend: GamepadBackend = "keyboard-mouse";
   private hostVigemAvailable = false;
+  private hostTargetPlugged = false;
+  private hostLastError = 0;
   private requestedBackendMode: "auto" | "vigem" | "keyboard-mouse" = "auto";
   private inputBlocked = false;
   private inputBlockedReason?: string;
@@ -156,12 +158,25 @@ export class PhoneJoystickMode {
     return this.active;
   }
 
-  setHostBackend(backend: GamepadBackend, vigemAvailable?: boolean): void {
+  setHostBackend(
+    backend: GamepadBackend,
+    vigemAvailable?: boolean,
+    targetPlugged?: boolean,
+    lastError?: number,
+  ): void {
     this.hostBackend = backend;
     if (vigemAvailable !== undefined) {
       this.hostVigemAvailable = vigemAvailable;
     } else if (backend === "vigem") {
       this.hostVigemAvailable = true;
+    }
+    if (targetPlugged !== undefined) {
+      this.hostTargetPlugged = targetPlugged;
+    } else if (backend === "vigem") {
+      this.hostTargetPlugged = true;
+    }
+    if (lastError !== undefined) {
+      this.hostLastError = lastError;
     }
     if (this.active) {
       this.updateGyroStatusUi();
@@ -188,8 +203,21 @@ export class PhoneJoystickMode {
     this.callbacks.setGamepadMode(this.requestedBackendMode, this.desiredKeyProfile());
   }
 
+  private get isXboxReady(): boolean {
+    return this.hostBackend === "vigem" && this.hostTargetPlugged;
+  }
+
+  private get isVigemPlugWarning(): boolean {
+    return (
+      this.requestedBackendMode !== "keyboard-mouse" &&
+      this.hostVigemAvailable &&
+      !this.hostTargetPlugged
+    );
+  }
+
   private backendBadgeText(): string {
-    if (this.hostBackend === "vigem") return "Xbox";
+    if (this.isXboxReady) return "Xbox";
+    if (this.isVigemPlugWarning) return "Xbox !";
     const kp = this.desiredKeyProfile();
     if (kp === "racing-arrows") return "Oklar";
     if (kp === "racing-wasd") return "WASD";
@@ -200,7 +228,7 @@ export class PhoneJoystickMode {
     const el = this.container.querySelector<HTMLElement>("#joy-backend-pill");
     if (el) {
       el.textContent = this.backendBadgeText();
-      el.classList.toggle("vigem", this.hostBackend === "vigem");
+      el.classList.toggle("vigem", this.isXboxReady);
     }
   }
 
@@ -554,6 +582,12 @@ export class PhoneJoystickMode {
       banner.classList.add("hidden");
       return;
     }
+    if (this.isVigemPlugWarning) {
+      banner.classList.remove("hidden");
+      const errSuffix = this.hostLastError ? ` (Hata ${this.hostLastError})` : "";
+      banner.innerHTML = `<span>Sanal Xbox 360 kolu PC'de takılamadı${escapeHtml(errSuffix)} · PC'de Ayarlar → Kolu Yenile deneyin</span>`;
+      return;
+    }
     if (this.inputBlocked && this.hostBackend !== "vigem") {
       banner.classList.remove("hidden");
       const msg =
@@ -603,7 +637,7 @@ export class PhoneJoystickMode {
         <button class="joy-top-btn joy-handle" id="joy-toggle-bar" title="Menüyü aç/gizle">
           ${icon(profile.steeringEnabled ? "wheel" : "pad")}
           <span>${escapeHtml(profile.name)}</span>
-          <em class="joy-backend-pill ${this.hostBackend === "vigem" ? "vigem" : ""}" id="joy-backend-pill">${escapeHtml(this.backendBadgeText())}</em>
+          <em class="joy-backend-pill ${this.isXboxReady ? "vigem" : ""}" id="joy-backend-pill">${escapeHtml(this.backendBadgeText())}</em>
         </button>
         <div class="joy-top-actions">
           <button class="joy-top-btn ${!profile.steeringEnabled ? "active" : ""}" id="joy-mode-pad" title="Joystick Modu">
@@ -828,9 +862,10 @@ export class PhoneJoystickMode {
   private renderSettingsDrawerHtml(): string {
     const s = this.store.settings;
     const profile = this.activeProfile;
-    const backendLabel =
-      this.hostBackend === "vigem"
-        ? "Xbox 360 Sanal Kol (ViGEmBus Aktif — Tam Analog Gaz & Direksiyon)"
+    const backendLabel = this.isXboxReady
+      ? "Xbox 360 Sanal Kol Takılı (ViGEmBus Aktif — Tam Analog Gaz & Direksiyon)"
+      : this.isVigemPlugWarning
+        ? `ViGEmBus var ancak sanal Xbox 360 kolu takılamadı${this.hostLastError ? ` (Win32 hata ${this.hostLastError})` : ""} — PC'de Ayarlar → Kolu Yenile'ye basın.`
         : this.hostVigemAvailable
           ? "Klavye/Fare modu seçili (ViGEmBus hazır — Otomatik veya Xbox'a geçebilirsiniz)"
           : "Klavye Modu (Gerçek analog Xbox kolu için PC'de Ayarlar → ViGEmBus Kur)";
@@ -905,7 +940,7 @@ export class PhoneJoystickMode {
               )
               .join("")}
           </div>
-          <small class="joy-backend-note">Modern: RT Gaz, LT Fren, A El Freni, X Nitro · Klasik NFS: A Gaz, X Fren, LT El Freni, RT Nitro. Tekil tuşları Düzenle'den değiştirebilirsiniz.</small>
+          <small class="joy-backend-note">Modern: RT Gaz, LT Fren, A El Freni, X Nitro · Klasik NFS: A Gaz, X Fren, LT El Freni, RT Nitro. NFS MW 2005'te oyun içi Options → Controls → Controller (Xbox 360 For Windows) seçili olmalı; tetikler atanmamışsa Klasik NFS (A/X Gaz) seçin.</small>
         </div>
 
         <label class="joy-set-row">
@@ -1047,7 +1082,10 @@ export class PhoneJoystickMode {
     const btnReset = this.container.querySelector<HTMLButtonElement>("#joy-btn-reset-profile");
     if (btnReset) {
       btnReset.onclick = () => {
-        const fresh = resetBuiltinProfile(this.activeProfile.id);
+        const fresh = resetBuiltinProfile(
+          this.activeProfile.id,
+          this.store.settings.xboxRacingMapping,
+        );
         if (!fresh) return;
         this.mutateActiveProfile(() => fresh);
         this.selectedControlId = null;

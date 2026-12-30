@@ -141,6 +141,8 @@ let gameOverlay: MobileGameOverlay | null = null;
 let joystickMode: PhoneJoystickMode | null = null;
 let hostGamepadBackend: GamepadBackend = "keyboard-mouse";
 let hostVigemAvailable = false;
+let hostGamepadTargetPlugged = false;
+let hostGamepadLastError = 0;
 let gamepadPoller: WebGamepadPoller | null = null;
 let statsTracker: StreamStatsTracker | null = null;
 let orientationTapFallbackCleanup: (() => void) | null = null;
@@ -755,7 +757,12 @@ function mountSessionStage(): HTMLVideoElement {
       syncSessionOrientation(stageEl, video);
     },
   });
-  joystickMode.setHostBackend(hostGamepadBackend, hostVigemAvailable);
+  joystickMode.setHostBackend(
+    hostGamepadBackend,
+    hostVigemAvailable,
+    hostGamepadTargetPlugged,
+    hostGamepadLastError,
+  );
 
   gamepadPoller = new WebGamepadPoller(
     (ev, rel) => peer?.sendInput(ev, rel),
@@ -891,6 +898,8 @@ function stopSession(): void {
   pointer = keyboard = keyboardMode = viewTransform = gameOverlay = joystickMode = statsTracker = gamepadPoller = null;
   hostGamepadBackend = "keyboard-mouse";
   hostVigemAvailable = false;
+  hostGamepadTargetPlugged = false;
+  hostGamepadLastError = 0;
   drafts.delete("in-password");
   screens = [];
   blackoutState = null;
@@ -989,6 +998,10 @@ function startSession(opts: {
             hostGamepadBackend = msg.capabilities.gamepadBackend;
           }
           hostVigemAvailable = Boolean(msg.capabilities?.vigemAvailable ?? hostGamepadBackend === "vigem");
+          hostGamepadTargetPlugged = Boolean(
+            msg.capabilities?.gamepadTargetPlugged ?? hostGamepadBackend === "vigem",
+          );
+          hostGamepadLastError = msg.capabilities?.gamepadLastError ?? 0;
           peer?.applyPlayoutDelay(streamConfig.lowLatencyPlayout);
           if (!connected) {
             connected = true;
@@ -998,7 +1011,12 @@ function startSession(opts: {
               void videoEl.play().catch(() => {});
             }
           } else {
-            joystickMode?.setHostBackend(hostGamepadBackend, hostVigemAvailable);
+            joystickMode?.setHostBackend(
+              hostGamepadBackend,
+              hostVigemAvailable,
+              hostGamepadTargetPlugged,
+              hostGamepadLastError,
+            );
             syncSessionOrientation(undefined, videoEl);
           }
         } else {
@@ -1023,7 +1041,16 @@ function startSession(opts: {
       } else if (msg.type === "gamepad-backend") {
         hostGamepadBackend = msg.backend;
         if (msg.vigemAvailable !== undefined) hostVigemAvailable = msg.vigemAvailable;
-        joystickMode?.setHostBackend(msg.backend, hostVigemAvailable);
+        if (msg.gamepadTargetPlugged !== undefined) {
+          hostGamepadTargetPlugged = msg.gamepadTargetPlugged;
+        }
+        if (msg.gamepadLastError !== undefined) hostGamepadLastError = msg.gamepadLastError;
+        joystickMode?.setHostBackend(
+          msg.backend,
+          hostVigemAvailable,
+          hostGamepadTargetPlugged,
+          hostGamepadLastError,
+        );
       } else if (msg.type === "input-blocked") {
         joystickMode?.setInputBlocked(msg.blocked, msg.reason);
       }

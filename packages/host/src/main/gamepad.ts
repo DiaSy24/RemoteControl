@@ -120,20 +120,49 @@ export interface GamepadInputSink {
   sendMouseMoveRelative: (dx: number, dy: number) => void;
 }
 
+export interface DirectVigemClientLike {
+  readonly isTargetPlugged: boolean;
+  readonly targetSerial: number;
+  readonly lastErrorCode: number;
+  ensureXbox360Target(): boolean;
+  updateXbox360(report: XusbReportData): boolean;
+  unplugTarget(): void;
+  dispose(): void;
+}
+
+export interface GamepadDiagnostics {
+  vigemAvailable: boolean;
+  targetPlugged: boolean;
+  serialNo: number;
+  lastError: number;
+  reportsSubmitted: number;
+  reportsFailed: number;
+  lastInputAt: number;
+  alwaysPlugVigem: boolean;
+  backend: GamepadBackend;
+}
+
 export interface GamepadInjectorOptions {
   sink?: GamepadInputSink;
   disableVigem?: boolean;
+  /** Keep virtual Xbox 360 target plugged in from startup for DirectInput games (e.g. NFS MW 2005). Defaults to true. */
+  alwaysPlugVigem?: boolean;
+  /** Optional factory for testing ViGEm target lifecycle without native Win32 handles. */
+  directVigemFactory?: () => DirectVigemClientLike | null;
 }
 
 const STICK_DEADZONE = 4500;
 const TRIGGER_THRESHOLD = 25;
 const LOOK_SPEED_PX_PER_TICK = 18;
+const CONSECUTIVE_FAILURE_RECOVERY_THRESHOLD = 3;
 
 export class GamepadInjector {
   private readonly sink: GamepadInputSink;
   private readonly disableVigem: boolean;
+  private readonly directVigemFactory: () => DirectVigemClientLike | null;
+  private alwaysPlugVigem: boolean;
 
-  private directVigem: DirectVigemClient | null = null;
+  private directVigem: DirectVigemClientLike | null = null;
   private vigemDll: VigemDllApi | null = null;
   private vigemDllClient: unknown = null;
   private vigemDllTarget: unknown = null;
@@ -141,6 +170,12 @@ export class GamepadInjector {
   private mode: "auto" | "vigem" | "keyboard-mouse" = "auto";
   private keyProfile: GamepadKeyProfile = "racing-arrows";
   private lastRecoveryAt = 0;
+  private consecutiveFailures = 0;
+  private reportsSubmitted = 0;
+  private reportsFailed = 0;
+  private lastInputAt = 0;
+  private vigemPlugFailed = false;
+  private testPulseTimer?: ReturnType<typeof setTimeout>;
 
   // Keyboard/mouse emulation state
   private heldKeys = new Set<string>();
@@ -153,6 +188,8 @@ export class GamepadInjector {
   constructor(opts: GamepadInjectorOptions = {}) {
     this.sink = opts.sink ?? { sendKeyScan, sendMouseButton, sendMouseMoveRelative };
     this.disableVigem = Boolean(opts.disableVigem);
+    this.alwaysPlugVigem = opts.alwaysPlugVigem ?? true;
+    this.directVigemFactory = opts.directVigemFactory ?? (() => DirectVigemClient.connect());
     if (!this.disableVigem) {
       this.initVigem();
     }
@@ -161,9 +198,13 @@ export class GamepadInjector {
   private initVigem(): void {
     try {
       // 1. Prefer direct Win32 DeviceIoControl client (zero external DLL needed)
-      const direct = DirectVigemClient.connect();
+      const direct = this.directVigemFactory();
       if (direct) {
         this.directVigem = direct;
+        this.vigemPlugFailed = false;
+        if (this.alwaysPlugVigem) {
+          this.ensureVigemTarget();
+        }
         return;
       }
 
@@ -180,6 +221,10 @@ export class GamepadInjector {
       }
       this.vigemDll = api;
       this.vigemDllClient = client;
+      this.vigemPlugFailed = false;
+      if (this.alwaysPlugVigem) {
+        this.ensureVigemTarget();
+      }
     } catch (err) {
       console.warn("[remotecontrol] initVigem failed, falling back to keyboard-mouse:", err);
     }
@@ -211,9 +256,21 @@ export class GamepadInjector {
     return Boolean(this.directVigem || (this.vigemDll && this.vigemDllClient));
   }
 
+  get isTargetPlugged(): boolean {
+    return this.hasPluggedVigemTarget;
+  }
+
+  get lastVigemError(): number {
+    return this.directVigem?.lastErrorCode ?? 0;
+  }
+
+  get alwaysPlugVigemEnabled(): boolean {
+    return this.alwaysPlugVigem;
+  }
+
   get backend(): GamepadBackend {
     if (this.mode === "keyboard-mouse") return "keyboard-mouse";
-    if (this.isVigemAvailable) return "vigem";
+    if (this.isVigemAvailable && (!this.vigemPlugFailed || this.hasPluggedVigemTarget)) return "vigem";
     return "keyboard-mouse";
   }
 
@@ -221,10 +278,84 @@ export class GamepadInjector {
     return this.keyProfile;
   }
 
+  getDiagnostics(): GamepadDiagnostics {
+    return {
+      vigemAvailable: this.isVigemAvailable,
+      targetPlugged: this.hasPluggedVigemTarget,
+      serialNo: this.directVigem?.targetSerial ?? (this.vigemDllTarget ? 1 : 0),
+      lastError: this.lastVigemError,
+      reportsSubmitted: this.reportsSubmitted,
+      reportsFailed: this.reportsFailed,
+      lastInputAt: this.lastInputAt,
+      alwaysPlugVigem: this.alwaysPlugVigem,
+      backend: this.backend,
+    };
+  }
+
+  setAlwaysPlugVigem(enabled: boolean): boolean {
+    this.alwaysPlugVigem = Boolean(enabled);
+    if (this.alwaysPlugVigem) {
+      if (!this.isVigemAvailable && !this.disableVigem) {
+        this.initVigem();
+      }
+      if (this.isVigemAvailable) {
+        this.ensureVigemTarget();
+      }
+    } else {
+      this.releaseAll();
+      this.unplugVigemTarget();
+    }
+    return this.hasPluggedVigemTarget;
+  }
+
+  sendTestPulse(): boolean {
+    if (!this.isVigemAvailable && !this.disableVigem) {
+      this.initVigem();
+    }
+    if (!this.ensureVigemTarget()) return false;
+    if (this.testPulseTimer) {
+      clearTimeout(this.testPulseTimer);
+      this.testPulseTimer = undefined;
+    }
+    const ok = this.submitVigemReport({
+      wButtons: XUSB_A,
+      bLeftTrigger: 0,
+      bRightTrigger: 128,
+      sThumbLX: 12000,
+      sThumbLY: 0,
+      sThumbRX: 0,
+      sThumbRY: 0,
+    });
+    if (ok) {
+      this.reportsSubmitted++;
+      this.lastInputAt = Date.now();
+      this.testPulseTimer = setTimeout(() => {
+        this.testPulseTimer = undefined;
+        if (this.hasPluggedVigemTarget) {
+          this.submitVigemReport({
+            wButtons: 0,
+            bLeftTrigger: 0,
+            bRightTrigger: 0,
+            sThumbLX: 0,
+            sThumbLY: 0,
+            sThumbRX: 0,
+            sThumbRY: 0,
+          });
+        }
+      }, 140);
+      this.testPulseTimer.unref?.();
+    } else {
+      this.reportsFailed++;
+    }
+    return ok;
+  }
+
   /** Re-probes ViGEmBus driver (e.g. immediately after user installs ViGEmBus). */
   reconnectVigem(): GamepadBackend {
     this.releaseAll();
     this.disposeVigemHandles();
+    this.consecutiveFailures = 0;
+    this.vigemPlugFailed = false;
     if (!this.disableVigem) {
       this.initVigem();
     }
@@ -253,16 +384,20 @@ export class GamepadInjector {
     this.releaseAll();
     this.mode = mode;
     if (mode === "keyboard-mouse") {
-      // Detach virtual Xbox 360 target so games immediately accept keyboard/mouse cleanly.
-      this.unplugVigemTarget();
+      // Keep virtual Xbox 360 target plugged (neutral) when alwaysPlugVigem is enabled
+      // so DirectInput games (e.g. NFS Most Wanted 2005) don't lose the controller handle.
+      if (!this.alwaysPlugVigem) {
+        this.unplugVigemTarget();
+      }
       return this.backend;
     }
     if (!this.isVigemAvailable && !this.disableVigem) {
       this.initVigem();
     }
-    // Eagerly plug in the virtual Xbox 360 target so games detect the controller right away.
+    // Eagerly plug in the virtual Xbox 360 target and reflect actual success/failure.
     if (this.isVigemAvailable) {
-      this.ensureVigemTarget();
+      const plugged = this.ensureVigemTarget();
+      this.vigemPlugFailed = !plugged;
     }
     return this.backend;
   }
@@ -277,18 +412,28 @@ export class GamepadInjector {
 
   private ensureVigemTarget(): boolean {
     if (this.directVigem) {
-      return this.directVigem.ensureXbox360Target();
+      const ok = this.directVigem.ensureXbox360Target();
+      this.vigemPlugFailed = !ok;
+      return ok;
     }
     if (!this.vigemDll || !this.vigemDllClient) return false;
-    if (this.vigemDllTarget) return true;
+    if (this.vigemDllTarget) {
+      this.vigemPlugFailed = false;
+      return true;
+    }
     const target = this.vigemDll.targetX360Alloc();
-    if (!target) return false;
+    if (!target) {
+      this.vigemPlugFailed = true;
+      return false;
+    }
     const res = this.vigemDll.targetAdd(this.vigemDllClient, target);
     if (res !== 0x20000000) {
       this.vigemDll.targetFree(target);
+      this.vigemPlugFailed = true;
       return false;
     }
     this.vigemDllTarget = target;
+    this.vigemPlugFailed = false;
     return true;
   }
 
@@ -303,7 +448,8 @@ export class GamepadInjector {
   }
 
   inject(event: GamepadEvent): void {
-    if (this.backend === "vigem" && this.ensureVigemTarget()) {
+    this.lastInputAt = Date.now();
+    if (this.mode !== "keyboard-mouse" && this.isVigemAvailable && this.ensureVigemTarget()) {
       const report: XusbReportData = {
         wButtons: toXusbButtons(event.buttons),
         bLeftTrigger: event.lt,
@@ -314,19 +460,34 @@ export class GamepadInjector {
         sThumbRX: event.rx,
         sThumbRY: Math.max(-32768, Math.min(32767, -event.ry)),
       };
-      if (this.submitVigemReport(report)) return;
+      if (this.submitVigemReport(report)) {
+        this.reportsSubmitted++;
+        this.consecutiveFailures = 0;
+        return;
+      }
 
-      // Rate-limited recovery if the virtual target or bus handle went stale.
+      this.reportsFailed++;
+      this.consecutiveFailures++;
+
+      // Avoid unplugging on a single transient failure (unplugging breaks DirectInput games).
+      // Only recover after consecutive failures and with rate limiting.
       const now = Date.now();
-      if (now - this.lastRecoveryAt >= 3000) {
+      if (
+        this.consecutiveFailures >= CONSECUTIVE_FAILURE_RECOVERY_THRESHOLD &&
+        now - this.lastRecoveryAt >= 3000
+      ) {
         this.lastRecoveryAt = now;
+        this.consecutiveFailures = 0;
         this.unplugVigemTarget();
-        if (this.ensureVigemTarget() && this.submitVigemReport(report)) return;
+        if (this.ensureVigemTarget() && this.submitVigemReport(report)) {
+          this.reportsSubmitted++;
+          return;
+        }
         this.disposeVigemHandles();
         if (!this.disableVigem) {
           this.initVigem();
-          if (this.ensureVigemTarget()) {
-            this.submitVigemReport(report);
+          if (this.ensureVigemTarget() && this.submitVigemReport(report)) {
+            this.reportsSubmitted++;
           }
         }
       }
@@ -489,6 +650,10 @@ export class GamepadInjector {
   }
 
   dispose(): void {
+    if (this.testPulseTimer) {
+      clearTimeout(this.testPulseTimer);
+      this.testPulseTimer = undefined;
+    }
     this.releaseAll();
     this.disposeVigemHandles();
   }

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import http from "node:http";
 import { WebSocket, WebSocketServer } from "ws";
 import { DEFAULT_STUN_SERVERS, GamepadButtonMask, SCANCODES } from "@remotecontrol/shared";
-import { GamepadInjector } from "../src/main/gamepad.ts";
+import { GamepadInjector, type DirectVigemClientLike } from "../src/main/gamepad.ts";
 import {
   IOCTL_VIGEM_BASE,
   IOCTL_VIGEM_CHECK_VERSION,
@@ -456,6 +456,138 @@ test("GamepadInjector setMode releases held inputs and switches cleanly between 
   assert.equal(injector.setMode("vigem"), "keyboard-mouse");
   assert.equal(injector.setMode("auto"), "keyboard-mouse");
   injector.dispose();
+});
+
+test("GamepadInjector alwaysPlugVigem plugs on startup, preserves target in keyboard-mouse mode, and recovers only after consecutive failures", () => {
+  let plugged = false;
+  let plugCount = 0;
+  let unplugCount = 0;
+  let failReports = false;
+  let lastErrorCode = 0;
+  let failNextPlug = false;
+  const submitted: Array<{ wButtons: number; bRightTrigger: number; sThumbLX: number }> = [];
+
+  const mockVigem: DirectVigemClientLike = {
+    get isTargetPlugged() {
+      return plugged;
+    },
+    get targetSerial() {
+      return plugged ? 1 : 0;
+    },
+    get lastErrorCode() {
+      return lastErrorCode;
+    },
+    ensureXbox360Target() {
+      if (plugged) return true;
+      if (failNextPlug) {
+        lastErrorCode = 1167;
+        return false;
+      }
+      plugged = true;
+      lastErrorCode = 0;
+      plugCount++;
+      return true;
+    },
+    updateXbox360(report) {
+      if (failReports) {
+        lastErrorCode = 21;
+        return false;
+      }
+      lastErrorCode = 0;
+      submitted.push({
+        wButtons: report.wButtons,
+        bRightTrigger: report.bRightTrigger,
+        sThumbLX: report.sThumbLX,
+      });
+      return true;
+    },
+    unplugTarget() {
+      if (plugged) {
+        plugged = false;
+        unplugCount++;
+      }
+    },
+    dispose() {
+      this.unplugTarget();
+    },
+  };
+
+  const injector = new GamepadInjector({
+    alwaysPlugVigem: true,
+    directVigemFactory: () => mockVigem,
+    sink: { sendKeyScan() {}, sendMouseButton() {}, sendMouseMoveRelative() {} },
+  });
+
+  // Plugged immediately on startup for DirectInput games (e.g. NFS MW 2005)
+  assert.equal(injector.isTargetPlugged, true);
+  assert.equal(plugCount, 1);
+  assert.equal(injector.backend, "vigem");
+
+  // Switching to keyboard-mouse keeps target plugged (neutral) when alwaysPlugVigem=true
+  assert.equal(injector.setMode("keyboard-mouse"), "keyboard-mouse");
+  assert.equal(injector.isTargetPlugged, true);
+  assert.equal(unplugCount, 0);
+
+  // Disabling alwaysPlugVigem unplugs target; re-enabling plugs it back
+  assert.equal(injector.setAlwaysPlugVigem(false), false);
+  assert.equal(unplugCount, 1);
+  assert.equal(injector.setAlwaysPlugVigem(true), true);
+  assert.equal(plugCount, 2);
+
+  // Switch back to vigem and submit a valid report
+  assert.equal(injector.setMode("vigem"), "vigem");
+  const ev = {
+    type: "gamepad" as const,
+    padIndex: 0,
+    buttons: GamepadButtonMask.A,
+    lx: 12000,
+    ly: 0,
+    rx: 0,
+    ry: 0,
+    lt: 0,
+    rt: 200,
+  };
+  injector.inject(ev);
+  assert.equal(injector.getDiagnostics().reportsSubmitted, 1);
+  assert.equal(injector.getDiagnostics().reportsFailed, 0);
+
+  // 1-2 transient failures must NOT unplug the virtual target
+  failReports = true;
+  const unplugsBefore = unplugCount;
+  injector.inject(ev);
+  injector.inject(ev);
+  assert.equal(unplugCount, unplugsBefore);
+  assert.equal(injector.getDiagnostics().reportsFailed, 2);
+
+  // 3rd consecutive failure triggers recovery
+  injector.inject(ev);
+  assert.ok(unplugCount > unplugsBefore);
+  assert.equal(injector.getDiagnostics().reportsFailed, 3);
+  assert.equal(injector.getDiagnostics().lastError, 21);
+
+  // If plugging fails during setMode("vigem"), backend honestly falls back to keyboard-mouse
+  failReports = false;
+  injector.setAlwaysPlugVigem(false);
+  failNextPlug = true;
+  assert.equal(injector.setMode("vigem"), "keyboard-mouse");
+  assert.equal(injector.isTargetPlugged, false);
+  assert.equal(injector.getDiagnostics().lastError, 1167);
+
+  injector.dispose();
+});
+
+test("config persists alwaysPlugXboxController defaulting to true", () => {
+  const dir = mkdtempSync(join(tmpdir(), "rc-xbox-cfg-"));
+  try {
+    const def = createDefaultConfig();
+    assert.equal(def.alwaysPlugXboxController, true);
+
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ alwaysPlugXboxController: false }), "utf8");
+    const loaded = initConfigStore(dir);
+    assert.equal(loaded.alwaysPlugXboxController, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("instance-bridge focuses running instance across loopback with token auth and cleans up", async () => {

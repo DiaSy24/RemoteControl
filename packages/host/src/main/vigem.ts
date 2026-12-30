@@ -265,6 +265,8 @@ export class DirectVigemClient {
   private reportEvent: NativeHandle = 0n;
   private lastError = 0;
   private lastWarnAt = 0;
+  private userReportReceived = false;
+  private settleNeutralTimer?: ReturnType<typeof setTimeout>;
   // Pre-allocated hot-path buffers for zero-GC 60-200Hz XUSB report submission
   private readonly reportBuf = new Uint8Array(20);
   private readonly reportView = new DataView(this.reportBuf.buffer);
@@ -281,6 +283,10 @@ export class DirectVigemClient {
 
   get isTargetPlugged(): boolean {
     return this.targetSerialNo > 0;
+  }
+
+  get targetSerial(): number {
+    return this.targetSerialNo;
   }
 
   get lastErrorCode(): number {
@@ -384,6 +390,7 @@ export class DirectVigemClient {
     const waitBuf = new Uint8Array(8);
     const waitView = new DataView(waitBuf.buffer);
 
+    let lastPlugError = 0;
     for (let serial = 1; serial <= VIGEM_TARGETS_MAX; serial++) {
       pluginBuf.fill(0);
       pluginView.setUint32(0, 16, true); // Size
@@ -393,7 +400,10 @@ export class DirectVigemClient {
       pluginView.setUint16(14, 0x028e, true); // Xbox 360 PID
 
       const plugged = sendIoctl(this.w32, this.busHandle, IOCTL_VIGEM_PLUGIN_TARGET, pluginBuf);
-      if (!plugged.ok) continue;
+      if (!plugged.ok) {
+        lastPlugError = plugged.lastError;
+        continue;
+      }
 
       waitBuf.fill(0);
       waitView.setUint32(0, 8, true);
@@ -401,9 +411,12 @@ export class DirectVigemClient {
       const ready = sendIoctl(this.w32, this.busHandle, IOCTL_VIGEM_WAIT_DEVICE_READY, waitBuf);
       if (ready.ok || ready.lastError === ERROR_INVALID_PARAMETER) {
         this.targetSerialNo = serial;
+        this.lastError = 0;
+        this.userReportReceived = false;
         // ViGEmBus initializes new XUSB PDOs with non-zero raw stick bytes until
-        // the first report arrives; immediately submit a clean neutral report.
-        this.updateXbox360({
+        // the first report arrives; immediately submit a clean neutral report and
+        // follow up once after PDO settles if no real input arrived yet.
+        const neutral: XusbReportData = {
           wButtons: 0,
           bLeftTrigger: 0,
           bRightTrigger: 0,
@@ -411,19 +424,51 @@ export class DirectVigemClient {
           sThumbLY: 0,
           sThumbRX: 0,
           sThumbRY: 0,
-        });
+        };
+        this.submitReportInternal(neutral);
+        this.clearSettleNeutralTimer();
+        this.settleNeutralTimer = setTimeout(() => {
+          this.settleNeutralTimer = undefined;
+          if (this.targetSerialNo === serial && !this.userReportReceived) {
+            this.submitReportInternal(neutral);
+          }
+        }, 180);
+        this.settleNeutralTimer.unref?.();
         return true;
       }
 
+      this.lastError = ready.lastError;
+      console.warn(
+        `[remotecontrol] ViGEmBus WAIT_DEVICE_READY failed for serial ${serial} (Win32 error ${ready.lastError})`,
+      );
       // Cleanup half-plugged slot
       this.unplugSerial(serial);
       break;
     }
 
+    if (lastPlugError !== 0 && this.lastError === 0) {
+      this.lastError = lastPlugError;
+      console.warn(
+        `[remotecontrol] ViGEmBus PLUGIN_TARGET failed across slots (Win32 error ${lastPlugError})`,
+      );
+    }
     return false;
   }
 
   updateXbox360(report: XusbReportData): boolean {
+    this.userReportReceived = true;
+    this.clearSettleNeutralTimer();
+    return this.submitReportInternal(report);
+  }
+
+  private clearSettleNeutralTimer(): void {
+    if (this.settleNeutralTimer) {
+      clearTimeout(this.settleNeutralTimer);
+      this.settleNeutralTimer = undefined;
+    }
+  }
+
+  private submitReportInternal(report: XusbReportData): boolean {
     if (isInvalidHandle(this.busHandle) || this.targetSerialNo <= 0) return false;
     writeXusbSubmitReportBuffer(this.reportView, this.targetSerialNo, report);
     if (!isInvalidHandle(this.reportEvent)) {
@@ -487,6 +532,7 @@ export class DirectVigemClient {
   }
 
   unplugTarget(): void {
+    this.clearSettleNeutralTimer();
     if (this.targetSerialNo > 0) {
       try {
         this.unplugSerial(this.targetSerialNo);

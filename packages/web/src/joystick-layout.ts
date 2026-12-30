@@ -438,9 +438,17 @@ export function removeControlFromList(
   return existing.filter((c) => c.id !== id);
 }
 
-export function resetBuiltinProfile(profileId: string): JoystickProfile | null {
+export function resetBuiltinProfile(
+  profileId: string,
+  xboxRacingMapping?: XboxRacingMapping,
+): JoystickProfile | null {
   const match = BUILTIN_PROFILES.find((p) => p.id === profileId);
-  return match ? cloneProfile(match) : null;
+  if (!match) return null;
+  const cloned = cloneProfile(match);
+  if (cloned.steeringEnabled && xboxRacingMapping) {
+    cloned.controls = applyXboxRacingMapping(cloned.controls, xboxRacingMapping);
+  }
+  return cloned;
 }
 
 export function createCustomProfile(

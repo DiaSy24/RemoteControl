@@ -63,6 +63,8 @@ function createMockSnapshot(): DashboardSnapshot {
       gamepadBackend: "vigem",
       gamepadKeyProfile: "racing-arrows",
       vigemAvailable: true,
+      gamepadTargetPlugged: true,
+      gamepadLastError: 0,
       clipboardSync: true,
       blackoutSupported: true,
       lanDirect: true,
@@ -75,6 +77,18 @@ function createMockSnapshot(): DashboardSnapshot {
     autostart: true,
     startMinimized: false,
     runAsAdmin: false,
+    alwaysPlugXboxController: true,
+    gamepadDiagnostics: {
+      vigemAvailable: true,
+      targetPlugged: true,
+      serialNo: 1,
+      lastError: 0,
+      reportsSubmitted: 0,
+      reportsFailed: 0,
+      lastInputAt: 0,
+      alwaysPlugVigem: true,
+      backend: "vigem",
+    },
     connectedClients: [
       { peerId: "lan-demo-1", label: "Pixel 9 Pro (LAN)", lanDirect: true, transport: "lan-direct", connectedAt: Date.now() - 45000 },
     ],
@@ -657,22 +671,54 @@ function renderSystem(s: DashboardSnapshot): string {
         </div>
         <div class="switch-row">
           <div>
-            <div>Sanal Xbox 360 Kolu (ViGEmBus)</div>
+            <div class="row" style="gap:8px;flex-wrap:wrap">
+              <span>Sanal Xbox 360 Kolu (ViGEmBus)</span>
+              ${
+                s.capabilities.vigemAvailable
+                  ? `<span class="badge green">ViGEmBus Aktif</span>`
+                  : `<span class="badge">Sürücü Yok</span>`
+              }
+              ${
+                s.capabilities.vigemAvailable
+                  ? s.capabilities.gamepadTargetPlugged
+                    ? `<span class="badge green">Xbox 360 Kolu Takılı</span>`
+                    : s.capabilities.gamepadLastError
+                      ? `<span class="badge amber">Hata: ${s.capabilities.gamepadLastError}</span>`
+                      : `<span class="badge amber">Takılı Değil</span>`
+                  : ""
+              }
+            </div>
             <div class="muted">${
               s.capabilities.vigemAvailable
-                ? "ViGEmBus sürücüsü aktif — telefondaki Joystick ve Direksiyon gerçek analog Xbox 360 kolu olarak çalışır."
+                ? s.capabilities.gamepadTargetPlugged
+                  ? "Sanal Xbox 360 kolu Windows'ta hazır — NFS Most Wanted 2005 gibi DirectInput oyunları açılışta kolu doğrudan görür."
+                  : s.capabilities.gamepadLastError
+                    ? `ViGEmBus bağlı ancak sanal kol takılamadı (Win32 hata ${s.capabilities.gamepadLastError}). Kolu Yenile'ye basın veya sürücüyü yeniden kurun.`
+                    : "ViGEmBus hazır ancak sanal kol şu an takılı değil. DirectInput oyunları için aşağıdaki başlangıç seçeneğini açık tutun."
                 : "Kurulu değil — telefon kolu şu an klavye/fare (Ok Tuşları / WASD) modunda çalışır. Gerçek analog Xbox 360 kolu için tek tıkla kurun."
             }</div>
           </div>
-          <div class="row" style="gap:6px">
+          <div class="row" style="gap:6px;flex-wrap:wrap">
             ${
               s.capabilities.vigemAvailable
-                ? `<span class="badge green">Aktif</span>`
+                ? `<button class="btn sm" id="btn-reconnect-vigem">Kolu Yenile</button>
+                   <button class="btn sm" id="btn-open-joy-cpl">Windows Kol Testi (joy.cpl)</button>`
                 : `<button class="btn primary sm" id="btn-install-vigem">ViGEmBus Kur</button>
                    <button class="btn sm" id="btn-reconnect-vigem">Yenile</button>`
             }
           </div>
         </div>
+        ${
+          s.capabilities.vigemAvailable
+            ? `<div class="switch-row">
+                <div>
+                  <div>Başlangıçta Sanal Kolu Hazır Tut (NFS MW gibi DirectInput oyunları için)</div>
+                  <div class="muted">RemoteControl açılır açılmaz sanal Xbox 360 kolunu takılı tutar; oyun açılmadan önce kol Windows'ta hazır olur.</div>
+                </div>
+                <input type="checkbox" id="chk-always-plug-xbox" ${s.alwaysPlugXboxController ? "checked" : ""} />
+              </div>`
+            : ""
+        }
         <div class="switch-row">
           <div>
             <div class="row" style="gap:8px">
@@ -1118,10 +1164,38 @@ function bindEvents(s: DashboardSnapshot): void {
     btnReconnectVigem.onclick = async () => {
       const res = await api?.reconnectVigemBus();
       showToast(
-        res?.vigemAvailable
-          ? "ViGEmBus algılandı — Sanal Xbox 360 Kolu aktif!"
-          : "ViGEmBus henüz algılanmadı.",
+        res?.gamepadTargetPlugged
+          ? "Sanal Xbox 360 kolu yenilendi ve Windows'a takıldı!"
+          : res?.vigemAvailable
+            ? res.gamepadLastError
+              ? `ViGEmBus algılandı ama kol takılamadı (Hata ${res.gamepadLastError}).`
+              : "ViGEmBus algılandı — sanal kol hazır."
+            : "ViGEmBus henüz algılanmadı.",
       );
+    };
+  }
+
+  const chkAlwaysPlugXbox = document.getElementById("chk-always-plug-xbox") as HTMLInputElement | null;
+  if (chkAlwaysPlugXbox) {
+    chkAlwaysPlugXbox.onchange = async () => {
+      const diag = await api?.setAlwaysPlugXbox(chkAlwaysPlugXbox.checked);
+      if (chkAlwaysPlugXbox.checked) {
+        showToast(
+          diag?.targetPlugged
+            ? "Sanal Xbox 360 kolu takıldı ve başlangıçta hazır tutulacak"
+            : "Ayar kaydedildi — kol takılamadı, Kolu Yenile'yi deneyin",
+        );
+      } else {
+        showToast("Sanal kol yalnızca telefon Joystick modundayken takılacak");
+      }
+    };
+  }
+
+  const btnOpenJoyCpl = document.getElementById("btn-open-joy-cpl");
+  if (btnOpenJoyCpl) {
+    btnOpenJoyCpl.onclick = async () => {
+      const res = await api?.openJoyCpl();
+      if (res && !res.ok && res.error) showToast(res.error);
     };
   }
 
